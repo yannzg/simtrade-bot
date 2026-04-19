@@ -240,7 +240,7 @@ async def _best_root(page: Page) -> Any:
     return page
 
 
-async def read_snapshot(page: Page, *, max_recent_trades: int = 12) -> MarketSnapshot:
+async def read_snapshot(page: Page, *, max_recent_trades: int = 20) -> MarketSnapshot:
     root = await _best_root(page)
     body_text = _normalize(await root.locator("body").inner_text())
     # Some key info (e.g. Gain) can be outside the iframe; also read full page text.

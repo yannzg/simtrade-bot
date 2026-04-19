@@ -48,6 +48,15 @@ class BotConfig(BaseModel):
     # Minimum number of recent prices required before the strategy acts
     min_prices: int = 8
 
+    # Hard price thresholds: only buy below this, only sell above this
+    buy_max_price: float = 9.5
+    sell_min_price: float = 10.5
+
+    # Trailing: sell after price pulls back this % from the recent peak (captures more upside)
+    # Trailing: buy after price bounces this % from the recent trough (avoids catching falling knife)
+    sell_trail_pct: float = 0.015
+    buy_recovery_pct: float = 0.010
+
 
 def load_config(config_path: str | Path) -> BotConfig:
     p = Path(config_path)

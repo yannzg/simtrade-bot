@@ -194,6 +194,10 @@ async def main() -> None:
                 min_prices=cfg.min_prices,
                 take_profit_pct=cfg.take_profit_pct,
                 entry_price=entry_price,
+                buy_max_price=cfg.buy_max_price,
+                sell_min_price=cfg.sell_min_price,
+                sell_trail_pct=cfg.sell_trail_pct,
+                buy_recovery_pct=cfg.buy_recovery_pct,
             )
 
             print(f"[decide] {d.side} qty={d.qty} reason={d.reason}")
