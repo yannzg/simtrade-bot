@@ -1,0 +1,510 @@
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+
+from typing import Any
+
+from playwright.async_api import Locator, Page
+
+from .parse import parse_euro_number, parse_int
+
+
+@dataclass(frozen=True)
+class MarketSnapshot:
+    last_price: float | None
+    gain_eur: float | None
+    cash_eur: float | None
+    titles_qty: int | None  # shares currently held
+    best_bid: float | None
+    best_ask: float | None
+    recent_prices: list[float]  # index 0 = most recent transaction
+
+
+def _normalize(s: str) -> str:
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+async def _find_table_near_text(root: Any, pattern: re.Pattern[str]) -> Locator | None:
+    """
+    Find a table near a heading/label matching pattern by walking up the DOM.
+    Works for both Page and Frame roots.
+    """
+    try:
+        heading = root.get_by_text(pattern).first
+        if not await heading.count():
+            return None
+        node = heading.locator("..")
+        for _ in range(6):
+            tbl = node.locator("table").first
+            if await tbl.count():
+                return tbl
+            node = node.locator("..")
+    except Exception:
+        return None
+    return None
+
+
+async def _table_rows_text(table: Locator, max_rows: int) -> list[list[str]]:
+    rows = table.locator("tr")
+    n = await rows.count()
+    out: list[list[str]] = []
+    for i in range(min(n, max_rows)):
+        cells = rows.nth(i).locator("th,td")
+        cn = await cells.count()
+        out.append([_normalize(await cells.nth(j).inner_text()) for j in range(cn)])
+    return out
+
+
+def _find_col(header: list[str], *keywords: str) -> int | None:
+    """Return index of first header cell that contains any of the given keywords (case-insensitive)."""
+    for i, cell in enumerate(header):
+        for kw in keywords:
+            if kw.lower() in cell.lower():
+                return i
+    return None
+
+
+async def _safe_table(section: Locator) -> list[list[str]]:
+    """Return parsed table rows from a section locator, or [] on any error."""
+    try:
+        tbl = section.locator("table").first
+        if not await tbl.count():
+            return []
+        return await _table_rows_text(tbl, 15)
+    except Exception:
+        return []
+
+
+_TRADING_KEYS = (
+    "Passer un ordre",
+    "Carnet d'ordres",
+    "Dernières transactions",
+    "Cash disponible",
+    "Titres disponibles",
+)
+
+# Known path for SimTrade's trading page (derived from observed analyse URL pattern)
+_TRADING_PATH = "/SIMTRADE/J/site/simulations/simulations_trading.php"
+
+
+async def _page_has_trading_ui(page: Page) -> bool:
+    try:
+        txt = await page.locator("body").inner_text(timeout=800)
+        if any(k in txt for k in _TRADING_KEYS):
+            return True
+    except Exception:
+        pass
+    for f in page.frames:
+        try:
+            txt = await f.locator("body").inner_text(timeout=500)
+            if any(k in txt for k in _TRADING_KEYS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def ensure_on_trading_page(page: Page) -> bool:
+    """
+    Navigate to the trading page if not already there.
+    Returns True if the trading UI is now visible.
+    """
+    if await _page_has_trading_ui(page):
+        return True
+
+    # Try clicking a "Trading" nav link first (avoids full page reload)
+    for label in (re.compile(r"\bTrading\b", re.I), re.compile(r"Passer un ordre", re.I)):
+        try:
+            await page.get_by_text(label).first.click(timeout=1000)
+            await page.wait_for_timeout(800)
+            if await _page_has_trading_ui(page):
+                print("[nav] Reached trading page via nav click")
+                return True
+        except Exception:
+            pass
+
+    def _origin(u: str) -> str | None:
+        try:
+            p = urlparse(u)
+            if not p.scheme or not p.netloc:
+                return None
+            return urlunparse((p.scheme, p.netloc, "", "", "", ""))
+        except Exception:
+            return None
+
+    def _extract_id_sim(u: str) -> str | None:
+        try:
+            p = urlparse(u)
+            qs = parse_qs(p.query)
+            if "idSimulation" in qs and qs["idSimulation"]:
+                return str(qs["idSimulation"][0])
+        except Exception:
+            pass
+        m = re.search(r"idSimulation=(\d+)", u)
+        return m.group(1) if m else None
+
+    # Prefer the exact Trading link in the left menu (contains idSimulation=XXXX).
+    try:
+        link = page.locator("a[href*='simulations_trading.php'][href*='idSimulation=']").first
+        if await link.count():
+            href = await link.get_attribute("href")
+            if href:
+                trading_url = href if href.startswith("http") else urljoin(page.url, href)
+                print(f"[nav] Navigating to trading page via href: {trading_url}")
+                await page.goto(trading_url, wait_until="domcontentloaded")
+                await page.wait_for_timeout(800)
+                if await _page_has_trading_ui(page):
+                    print("[nav] Trading page loaded OK (href)")
+                    return True
+    except Exception:
+        pass
+
+    # Fall back to direct URL navigation, but preserve idSimulation if we can.
+    try:
+        origin = _origin(page.url)
+        id_sim = _extract_id_sim(page.url)
+        if origin:
+            trading_url = origin + _TRADING_PATH
+            if id_sim:
+                trading_url = trading_url + f"?idSimulation={id_sim}"
+            print(f"[nav] Navigating to trading page: {trading_url}")
+            await page.goto(trading_url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(800)
+            if await _page_has_trading_ui(page):
+                print("[nav] Trading page loaded OK (direct)")
+                return True
+    except Exception as e:
+        print(f"[nav] goto failed: {e}")
+
+    print("[nav] WARN: could not reach trading page")
+    return False
+
+
+async def get_trading_url(page: Page) -> str | None:
+    """
+    Return an absolute trading URL including idSimulation=... if discoverable.
+    This is the most stable way to keep the bot on the Trading screen.
+    """
+    # 1) Prefer the exact left-nav link.
+    try:
+        link = page.locator("a[href*='simulations_trading.php'][href*='idSimulation=']").first
+        if await link.count():
+            href = await link.get_attribute("href")
+            if href:
+                return href if href.startswith("http") else urljoin(page.url, href)
+    except Exception:
+        pass
+
+    # 2) Build from current origin + extracted idSimulation.
+    try:
+        p = urlparse(page.url)
+        if not p.scheme or not p.netloc:
+            return None
+        origin = urlunparse((p.scheme, p.netloc, "", "", "", ""))
+        qs = parse_qs(p.query)
+        id_sim = None
+        if "idSimulation" in qs and qs["idSimulation"]:
+            id_sim = str(qs["idSimulation"][0])
+        else:
+            m = re.search(r"idSimulation=(\d+)", page.url)
+            id_sim = m.group(1) if m else None
+        if not id_sim:
+            return None
+        return origin + _TRADING_PATH + f"?idSimulation={id_sim}"
+    except Exception:
+        return None
+
+
+async def _best_root(page: Page) -> Any:
+    """
+    Return a locator-capable root (Page or Frame) that contains the trading UI.
+    SimTrade sometimes renders inside an iframe.
+    """
+    try:
+        txt = await page.locator("body").inner_text(timeout=800)
+        if any(k in txt for k in _TRADING_KEYS):
+            return page
+    except Exception:
+        pass
+
+    for f in page.frames:
+        try:
+            txt = await f.locator("body").inner_text(timeout=500)
+        except Exception:
+            continue
+        if any(k in txt for k in _TRADING_KEYS):
+            return f
+
+    return page
+
+
+async def read_snapshot(page: Page, *, max_recent_trades: int = 12) -> MarketSnapshot:
+    root = await _best_root(page)
+    body_text = _normalize(await root.locator("body").inner_text())
+    # Some key info (e.g. Gain) can be outside the iframe; also read full page text.
+    try:
+        full_text = _normalize(await page.locator("body").inner_text(timeout=800))
+    except Exception:
+        full_text = body_text
+
+    # --- Last price ---
+    last_price: float | None = None
+    try:
+        m = re.search(r"Dernier cours\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*(?:[.,][0-9]+)?)", body_text, re.I)
+        if m:
+            last_price = parse_euro_number(m.group(1))
+    except Exception:
+        pass
+
+    # --- Gain ---
+    gain_eur: float | None = None
+    try:
+        # Prefer full page text since "Gain" often lives in the top bar.
+        gm = re.search(r"\bGain\b\s*[:\-]\s*([-+]?\s*[0-9][0-9\s\u202f\u00a0]*(?:[.,][0-9]+)?)", full_text, re.I)
+        if gm:
+            gain_eur = parse_euro_number(gm.group(1))
+    except Exception:
+        pass
+
+    # --- Cash ---
+    cash_eur: float | None = None
+    try:
+        cm = re.search(
+            r"Cash disponible\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*(?:[.,][0-9]+)?)",
+            body_text, re.I,
+        )
+        if cm:
+            cash_eur = parse_euro_number(cm.group(1))
+    except Exception:
+        pass
+
+    # --- Titles held ---
+    titles_qty: int | None = None
+    try:
+        tm = re.search(r"Titres disponibles\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*)", body_text, re.I)
+        if tm:
+            titles_qty = parse_int(tm.group(1))
+    except Exception:
+        pass
+
+    # --- Order book (Carnet d'ordres) ---
+    best_bid: float | None = None
+    best_ask: float | None = None
+    try:
+        tbl = await _find_table_near_text(root, re.compile(r"Carnet d.?ordres", re.I))
+        rows = await _table_rows_text(tbl, 15) if tbl is not None else []
+        if len(rows) >= 2:
+            header = rows[0]
+            bid_idx = _find_col(header, "Achat", "Bid", "Acheteur")
+            ask_idx = _find_col(header, "Vente", "Ask", "Vendeur")
+            if bid_idx is not None and ask_idx is not None:
+                first_data = rows[1]
+                if bid_idx < len(first_data):
+                    best_bid = parse_euro_number(first_data[bid_idx])
+                if ask_idx < len(first_data):
+                    best_ask = parse_euro_number(first_data[ask_idx])
+    except Exception:
+        pass
+
+    # --- Recent transactions (Dernières transactions) ---
+    recent_prices: list[float] = []
+    try:
+        tbl = await _find_table_near_text(root, re.compile(r"Derni[eè]res transactions", re.I))
+        rows = await _table_rows_text(tbl, max_recent_trades + 3) if tbl is not None else []
+        if rows:
+            header = rows[0]
+            cours_idx = _find_col(header, "Cours", "Prix", "Price")
+            if cours_idx is not None:
+                for r in rows[1 : max_recent_trades + 1]:
+                    if cours_idx < len(r):
+                        p = parse_euro_number(r[cours_idx])
+                        if p is not None and p > 0:
+                            recent_prices.append(p)
+    except Exception:
+        pass
+
+    return MarketSnapshot(
+        last_price=last_price,
+        gain_eur=gain_eur,
+        cash_eur=cash_eur,
+        titles_qty=titles_qty,
+        best_bid=best_bid,
+        best_ask=best_ask,
+        recent_prices=recent_prices,
+    )
+
+
+async def _fill_input(inp: Locator, value: str) -> bool:
+    """Fill an input reliably, firing the events frameworks need to react."""
+    try:
+        await inp.wait_for(state="visible", timeout=1500)
+        await inp.scroll_into_view_if_needed()
+        await inp.click(timeout=800)
+        await inp.press("Control+a")
+        await inp.fill(value)
+        await inp.dispatch_event("input")
+        await inp.dispatch_event("change")
+        try:
+            v = await inp.input_value()
+            if v.strip() == value.strip():
+                return True
+        except Exception:
+            return True
+        # Fallback: key-by-key typing (guaranteed to trigger all events)
+        await inp.press("Control+a")
+        await inp.press("Delete")
+        await inp.press_sequentially(value, delay=40)
+        await inp.dispatch_event("input")
+        await inp.dispatch_event("change")
+        return True
+    except Exception as e:
+        print(f"[fill_input] error filling '{value}': {e}")
+        return False
+
+
+async def _click_submit(btn: Locator, *, label: str) -> bool:
+    """
+    Click a submit-like control robustly.
+    SimTrade uses <input type='submit' value='Acheter/Vendre'> which can be finicky
+    if the page auto-scrolls or overlays are present.
+    """
+    try:
+        await btn.wait_for(state="visible", timeout=2500)
+    except Exception as e:
+        print(f"[click_submit] {label}: not visible: {e}")
+        return False
+    try:
+        await btn.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    # 1) Normal click
+    try:
+        await btn.click(timeout=2000)
+        return True
+    except Exception as e:
+        print(f"[click_submit] {label}: normal click failed: {e}")
+    # 2) Force click (bypass hit-target issues)
+    try:
+        await btn.click(timeout=2000, force=True)
+        return True
+    except Exception as e:
+        print(f"[click_submit] {label}: force click failed: {e}")
+    # 3) DOM click as last resort
+    try:
+        await btn.evaluate("el => el.click()")
+        return True
+    except Exception as e:
+        print(f"[click_submit] {label}: DOM click failed: {e}")
+        return False
+
+
+async def place_order(
+    page: Page,
+    *,
+    side: str,  # "buy" | "sell"
+    qty: int,
+    order_type: str = "MAR",
+    limit_price: float | None = None,
+    dry_run: bool = True,
+) -> None:
+    if qty <= 0:
+        return
+
+    await ensure_on_trading_page(page)
+    root = await _best_root(page)
+
+    order_type_upper = order_type.upper()
+    btn_value = "Acheter" if side.lower() == "buy" else "Vendre"
+    # SimTrade may use a single "Acheter/Vendre" button for both sides
+    btn_value_alt = "Acheter/Vendre"
+
+    # Step 1: Select order type — let the page's JS update the form before we fill fields.
+    try:
+        type_sel = root.locator("[name='type_ordre']").first
+        if await type_sel.count():
+            opt_value = await root.evaluate(
+                """(target) => {
+                    const sel = document.querySelector("[name='type_ordre']");
+                    if (!sel) return null;
+                    for (let opt of sel.options) {
+                        if (opt.text.toUpperCase().includes(target)) return opt.value;
+                    }
+                    return null;
+                }""",
+                f"({order_type_upper})",
+            )
+            if opt_value is not None:
+                await type_sel.select_option(value=str(opt_value))
+            else:
+                print(f"[place_order] WARN: no option matching ({order_type_upper})")
+        else:
+            print("[place_order] WARN: type_ordre select not found")
+    except Exception as e:
+        print(f"[place_order] type select error: {e}")
+
+    # Wait for the page's JS to show/hide the price field after type change.
+    await page.wait_for_timeout(450)
+
+    # Step 2: Fill quantity
+    try:
+        qty_inp = root.locator("[name='qte_ordre']").first
+        if await qty_inp.count():
+            await _fill_input(qty_inp, str(qty))
+        else:
+            print("[place_order] WARN: qte_ordre not found")
+            return
+    except Exception as e:
+        print(f"[place_order] qty fill error: {e}")
+        return
+
+    # Step 3: Fill limit price if LIM
+    if order_type_upper == "LIM" and limit_price is not None:
+        price_str = f"{limit_price:.2f}".replace(".", ",")
+        filled_price = False
+        for field_name in ("montant_ordre", "limite_ordre", "cours_ordre"):
+            try:
+                price_inp = root.locator(f"[name='{field_name}']").first
+                if await price_inp.count():
+                    await _fill_input(price_inp, price_str)
+                    filled_price = True
+                    break
+            except Exception:
+                continue
+        if not filled_price:
+            print(f"[place_order] WARN: price field not found for LIM order")
+
+    if dry_run:
+        print(f"[place_order] dry_run: would {side} qty={qty} type={order_type} limit={limit_price}")
+        return
+
+    # Step 4: Submit — try specific button, then "Acheter/Vendre" fallback, then form.submit
+    btn = root.locator(f"input[type='submit'][value='{btn_value}']").first
+    clicked = await _click_submit(btn, label=f"{side}/{btn_value}")
+    if not clicked:
+        # Try the combined "Acheter/Vendre" button that SimTrade sometimes uses
+        btn_av = root.locator(f"input[type='submit'][value='{btn_value_alt}']").first
+        clicked = await _click_submit(btn_av, label=f"{side}/{btn_value_alt}")
+    if not clicked:
+        # Last resort: JS click through all candidate buttons
+        submitted = await root.evaluate(
+            """([v1, v2]) => {
+                for (const v of [v1, v2]) {
+                    const btn = document.querySelector("input[type='submit'][value='" + v + "']");
+                    if (btn) { btn.click(); return "js-btn:" + v; }
+                }
+                // Absolute last resort — form.submit() loses button value
+                const form = document.querySelector("form");
+                if (form) { form.submit(); return "form.submit"; }
+                return null;
+            }""",
+            [btn_value, btn_value_alt],
+        )
+        print(f"[place_order] JS fallback: {submitted}")
+        if not submitted:
+            print(f"[place_order] ERROR: all submit methods failed")
+            return
+
+    await page.wait_for_timeout(800)  # let the server process and page update
+    print(f"[place_order] submitted {side} qty={qty} type={order_type} limit={limit_price}")

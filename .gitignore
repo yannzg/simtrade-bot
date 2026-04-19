@@ -1,0 +1,33 @@
+.DS_Store
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Local config (commit config.example.json instead)
+config.json
+
+# Local runtime output
+diagnose_out.txt
+
+# Browser / Playwright local state
+.chrome-profile/
+playwright/.cache/
+**/playwright/.cache/
+
+# Generated artifacts (screenshots, debug dumps, etc.)
+artifacts/
+
+# IDE
+.idea/

@@ -1,0 +1,20 @@
+{
+  "url": "https://example.com/simtrade",
+  "headless": false,
+  "slow_mo_ms": 30,
+  "poll_interval_ms": 500,
+  "dry_run": true,
+  "use_existing_chrome": false,
+  "cdp_url": "http://127.0.0.1:9222",
+  "max_order_qty": 200,
+  "max_position_qty": 2000,
+  "min_cash_reserve_eur": 200,
+  "fast_ema_alpha": 0.4,
+  "slow_ema_alpha": 0.15,
+  "momentum_threshold": 0.02,
+  "spread_threshold": 0.15,
+  "stop_loss_pct": 0.05,
+  "min_trade_interval_s": 15.0,
+  "signal_persistence": 3,
+  "min_prices": 8
+}

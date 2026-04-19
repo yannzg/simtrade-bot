@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+from pathlib import Path
+from time import monotonic
+
+from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
+
+from .config import BotConfig, load_config
+from .page import ensure_on_trading_page, get_trading_url, place_order, read_snapshot
+from .strategy import decide
+
+
+async def _connect_browser(cfg: BotConfig) -> tuple[Playwright, Browser, BrowserContext, Page]:
+    pw = await async_playwright().start()
+    if cfg.use_existing_chrome:
+        browser = await pw.chromium.connect_over_cdp(cfg.cdp_url)
+        context = browser.contexts[0] if browser.contexts else await browser.new_context()
+        page = context.pages[0] if context.pages else await context.new_page()
+        return pw, browser, context, page
+    browser = await pw.chromium.launch(headless=cfg.headless, slow_mo=cfg.slow_mo_ms)
+    context = await browser.new_context()
+    page = await context.new_page()
+    return pw, browser, context, page
+
+
+async def _pick_trading_page(context: BrowserContext, fallback: Page) -> Page:
+    # Prefer an already-open tab that contains trading UI text.
+    for p in context.pages:
+        try:
+            body = await p.locator("body").inner_text(timeout=1200)
+        except Exception:
+            continue
+        if any(
+            key in body
+            for key in (
+                "Passer un ordre",
+                "Carnet d'ordres",
+                "Dernières transactions",
+                "Cash disponible",
+                "Tous les ordres",
+            )
+        ):
+            return p
+    return fallback
+
+
+async def _pick_trading_page_any_context(browser: Browser, fallback: Page) -> Page:
+    # CDP can expose multiple contexts; search all of them.
+    for ctx in browser.contexts:
+        p = ctx.pages[0] if ctx.pages else None
+        if p is None:
+            continue
+        chosen = await _pick_trading_page(ctx, p)
+        if chosen is not p or chosen is fallback:
+            # chosen is either a trading page or the context's first page
+            try:
+                body = await chosen.locator("body").inner_text(timeout=800)
+            except Exception:
+                continue
+            if any(k in body for k in ("Passer un ordre", "Carnet d'ordres", "Dernières transactions", "Cash disponible", "Tous les ordres")):
+                return chosen
+    return fallback
+
+
+async def main() -> None:
+    cfg_path = Path("config.json")
+    if not cfg_path.exists():
+        raise SystemExit("Missing config.json. Copy config.example.json -> config.json and edit it.")
+    cfg = load_config(cfg_path)
+
+    pw, browser, context, page = await _connect_browser(cfg)
+
+    # Track weighted-average entry price of the current position
+    entry_price: float | None = None
+    last_pos: int | None = None
+
+    try:
+        # Auto-accept blocking JS dialogs (alerts/confirm) that can appear on order submission.
+        def _wire_dialogs(p: Page) -> None:
+            try:
+                async def _safe_accept(d):
+                    try:
+                        await d.accept()
+                    except Exception:
+                        # Dialog can disappear before accept() runs; ignore.
+                        pass
+
+                p.on("dialog", lambda d: asyncio.create_task(_safe_accept(d)))
+            except Exception:
+                pass
+
+        for ctx in browser.contexts:
+            for p in ctx.pages:
+                _wire_dialogs(p)
+            try:
+                ctx.on("page", lambda p: _wire_dialogs(p))
+            except Exception:
+                pass
+
+        if cfg.use_existing_chrome:
+            page = await _pick_trading_page_any_context(browser, page)
+        else:
+            await page.goto(cfg.url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(600)
+
+        # Ensure we land on the trading page, not the analysis page
+        await ensure_on_trading_page(page)
+        locked_trading_url = await get_trading_url(page)
+        if locked_trading_url:
+            print(f"[run] Locked trading URL: {locked_trading_url}")
+
+        # Dump form structure so we know exact field names and button values
+        from .page import _best_root
+        _root = await _best_root(page)
+        form_info = await _root.evaluate("""() => {
+            return Array.from(document.querySelectorAll('form')).map(f => ({
+                action: f.action,
+                fields: Array.from(f.elements).map(e => ({
+                    tag: e.tagName, name: e.name, type: e.type, value: e.value
+                }))
+            }));
+        }""")
+        print(f"[form-diag] forms={json.dumps(form_info, ensure_ascii=False)}")
+
+        last_action_t = 0.0
+        consecutive_empty = 0
+        signal_streak = 0   # consecutive polls where signal exceeded threshold
+        last_signal_side = ""
+        while True:
+            # IMPORTANT: Don't keep re-picking tabs every loop; it can switch to
+            # a non-trading page and we lose the order form. Stay on the current page.
+
+            snap = await read_snapshot(page)
+            print(f"[snap] price={snap.last_price} cash={snap.cash_eur} pos={snap.titles_qty} prices={len(snap.recent_prices)} bid={snap.best_bid} ask={snap.best_ask}")
+
+            # If key fields are missing we're probably on the wrong page — navigate back
+            if snap.cash_eur is None and snap.titles_qty is None and not snap.recent_prices:
+                consecutive_empty += 1
+                try:
+                    print(f"[run] empty snap #{consecutive_empty} — current URL: {page.url}")
+                    body_snip = (await page.locator("body").inner_text(timeout=800))[:300].replace("\n", " ")
+                    print(f"[run] page text preview: {body_snip!r}")
+                except Exception:
+                    pass
+                if consecutive_empty >= 3:
+                    print("[run] On wrong page (no trading data) — re-navigating to trading page")
+                    if locked_trading_url:
+                        try:
+                            await page.goto(locked_trading_url, wait_until="domcontentloaded")
+                            await page.wait_for_timeout(1200)
+                        except Exception:
+                            pass
+                    await ensure_on_trading_page(page)
+                    # If still wrong after navigation, re-lock to the best trading tab once.
+                    if cfg.use_existing_chrome:
+                        try:
+                            page = await _pick_trading_page_any_context(browser, page)
+                        except Exception:
+                            pass
+                    consecutive_empty = 0
+                await page.wait_for_timeout(cfg.poll_interval_ms)
+                continue
+            consecutive_empty = 0
+
+            # Update cost-basis tracking whenever position size changes
+            if snap.titles_qty is not None:
+                current_pos = snap.titles_qty
+                if last_pos is not None and snap.last_price:
+                    if current_pos > last_pos:
+                        bought = current_pos - last_pos
+                        if entry_price is None or last_pos == 0:
+                            entry_price = snap.last_price
+                        else:
+                            entry_price = (
+                                entry_price * last_pos + snap.last_price * bought
+                            ) / current_pos
+                    elif current_pos == 0:
+                        entry_price = None
+                last_pos = current_pos
+
+            d = decide(
+                snap,
+                fast_ema_alpha=cfg.fast_ema_alpha,
+                slow_ema_alpha=cfg.slow_ema_alpha,
+                momentum_threshold=cfg.momentum_threshold,
+                spread_threshold=cfg.spread_threshold,
+                max_order_qty=cfg.max_order_qty,
+                max_position_qty=cfg.max_position_qty,
+                min_cash_reserve_eur=cfg.min_cash_reserve_eur,
+                stop_loss_pct=cfg.stop_loss_pct,
+                min_prices=cfg.min_prices,
+                take_profit_pct=cfg.take_profit_pct,
+                entry_price=entry_price,
+            )
+
+            print(f"[decide] {d.side} qty={d.qty} reason={d.reason}")
+
+            # Signal persistence: require the same direction for N consecutive polls
+            # before committing to a trade — filters out noise spikes
+            if d.side in ("buy", "sell"):
+                if d.side == last_signal_side:
+                    signal_streak += 1
+                else:
+                    signal_streak = 1
+                    last_signal_side = d.side
+            else:
+                signal_streak = 0
+                last_signal_side = ""
+
+            now = monotonic()
+            should_act = (
+                d.side in ("buy", "sell")
+                and signal_streak >= cfg.signal_persistence
+                and (now - last_action_t) >= cfg.min_trade_interval_s
+            )
+            if should_act:
+                # Human-like pause before touching the form (1–3 s)
+                await page.wait_for_timeout(random.randint(1000, 3000))
+                print(
+                    json.dumps(
+                        {
+                            "side": d.side,
+                            "qty": d.qty,
+                            "type": d.order_type,
+                            "limit": d.limit_price,
+                            "reason": d.reason,
+                            "dry_run": cfg.dry_run,
+                            "last_price": snap.last_price,
+                            "entry_price": entry_price,
+                            "gain": snap.gain_eur,
+                            "cash": snap.cash_eur,
+                            "pos": snap.titles_qty,
+                            "best_bid": snap.best_bid,
+                            "best_ask": snap.best_ask,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                try:
+                    await place_order(
+                        page,
+                        side=d.side,
+                        qty=d.qty,
+                        order_type=d.order_type,
+                        limit_price=d.limit_price,
+                        dry_run=cfg.dry_run,
+                    )
+                except Exception as exc:
+                    print(json.dumps({"order_error": str(exc)}, ensure_ascii=False))
+                last_action_t = monotonic()
+
+            # Jittered poll interval: ±30% of base so timing is never perfectly regular
+            jitter = random.uniform(0.7, 1.3)
+            await page.wait_for_timeout(int(cfg.poll_interval_ms * jitter))
+    finally:
+        if not cfg.use_existing_chrome:
+            await context.close()
+            await browser.close()
+        await pw.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
