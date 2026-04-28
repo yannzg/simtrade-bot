@@ -22,6 +22,13 @@ class BotConfig(BaseModel):
     max_position_qty: int = 2000
     min_cash_reserve_eur: float = 200.0
 
+    # Relative-performance objective:
+    # SimTrade ranks by performance vs "no orders". A strong approach is to trade
+    # around a baseline position (usually your initial shares) to harvest swings
+    # while staying close to the do-nothing exposure.
+    target_position_qty: int | None = None  # default: initial position on first snapshot
+    position_band_qty: int = 300  # allowed deviation from target position before forcing buy/sell bias
+
     # EMA sensitivity: fast reacts quickly, slow anchors the trend
     fast_ema_alpha: float = 0.4
     slow_ema_alpha: float = 0.15
@@ -32,6 +39,22 @@ class BotConfig(BaseModel):
 
     # Relative spread above which limit orders are used (set high to mostly use MAR)
     spread_threshold: float = 0.15
+
+    # Which order types the strategy is allowed to use when choosing automatically.
+    # Supported by the bot: MAR, LIM, ML, ASD, APD.
+    # Note: ASD/APD require "Seuil"/"Limite" fields and are typically used for stop orders.
+    allowed_order_types: list[str] = ["ML", "LIM", "MAR"]
+
+    # --- Protective orders (optional) ---
+    # If enabled, when holding a position the bot will place:
+    # - a stop order (ASD or APD) based on entry_price and stop_loss_pct
+    # - optionally a take-profit limit order (LIM) based on entry_price and take_profit_pct
+    protective_orders_enabled: bool = True
+    stop_order_type: str = "ASD"  # "ASD" (stop market) or "APD" (stop-limit)
+    # For APD (stop-limit), set the limit slightly BELOW the trigger for sells so it still fills.
+    # Example: 0.003 means limit = trigger * (1 - 0.003).
+    stop_limit_offset_pct: float = 0.003
+    take_profit_order_enabled: bool = True
 
     # Stop-loss: exit full position if price falls this % below tracked entry price
     stop_loss_pct: float = 0.05

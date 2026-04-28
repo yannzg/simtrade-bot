@@ -381,13 +381,14 @@ async def _click_submit(btn: Locator, *, label: str) -> bool:
         pass
     # 1) Normal click
     try:
-        await btn.click(timeout=2000)
+        # SimTrade's onclick often triggers async work; avoid Playwright waiting for navigation.
+        await btn.click(timeout=8000, no_wait_after=True)
         return True
     except Exception as e:
         print(f"[click_submit] {label}: normal click failed: {e}")
     # 2) Force click (bypass hit-target issues)
     try:
-        await btn.click(timeout=2000, force=True)
+        await btn.click(timeout=8000, force=True, no_wait_after=True)
         return True
     except Exception as e:
         print(f"[click_submit] {label}: force click failed: {e}")
@@ -400,12 +401,62 @@ async def _click_submit(btn: Locator, *, label: str) -> bool:
         return False
 
 
+async def _fill_money_field(
+    root: Any,
+    *,
+    value_eur: float,
+    candidate_names: tuple[str, ...],
+    label_patterns: tuple[re.Pattern[str], ...],
+) -> bool:
+    """
+    Fill a money input for fields like "Limite" or "Seuil".
+    We try name=... first (stable), then fall back to finding a nearby label row.
+    """
+    value_str = f"{value_eur:.2f}".replace(".", ",")
+
+    # 1) By known field names (fast + stable)
+    for name in candidate_names:
+        try:
+            inp = root.locator(f"[name='{name}']").first
+            if await inp.count():
+                return await _fill_input(inp, value_str)
+        except Exception:
+            continue
+
+    # 2) By a nearby label (works when SimTrade changes field names)
+    for pat in label_patterns:
+        try:
+            # Most often rendered in a table row
+            row = root.locator("tr").filter(has_text=pat).first
+            if await row.count():
+                inp = row.locator("input").first
+                if await inp.count():
+                    return await _fill_input(inp, value_str)
+        except Exception:
+            pass
+        try:
+            # Fallback: walk up from the label text node
+            label_node = root.get_by_text(pat).first
+            if await label_node.count():
+                node = label_node.locator("..")
+                for _ in range(5):
+                    inp = node.locator("input").first
+                    if await inp.count():
+                        return await _fill_input(inp, value_str)
+                    node = node.locator("..")
+        except Exception:
+            continue
+
+    return False
+
+
 async def place_order(
     page: Page,
     *,
     side: str,  # "buy" | "sell"
     qty: int,
     order_type: str = "MAR",
+    trigger_price: float | None = None,  # ASD/APD "Seuil"
     limit_price: float | None = None,
     dry_run: bool = True,
 ) -> None:
@@ -460,23 +511,32 @@ async def place_order(
         return
 
     # Step 3: Fill limit price if LIM
-    if order_type_upper == "LIM" and limit_price is not None:
-        price_str = f"{limit_price:.2f}".replace(".", ",")
-        filled_price = False
-        for field_name in ("montant_ordre", "limite_ordre", "cours_ordre"):
-            try:
-                price_inp = root.locator(f"[name='{field_name}']").first
-                if await price_inp.count():
-                    await _fill_input(price_inp, price_str)
-                    filled_price = True
-                    break
-            except Exception:
-                continue
-        if not filled_price:
-            print(f"[place_order] WARN: price field not found for LIM order")
+    if order_type_upper in ("LIM", "APD") and limit_price is not None:
+        ok = await _fill_money_field(
+            root,
+            value_eur=limit_price,
+            candidate_names=("montant_ordre", "limite_ordre", "cours_ordre", "limite", "limit"),
+            label_patterns=(re.compile(r"\bLimite\b", re.I),),
+        )
+        if not ok:
+            print(f"[place_order] WARN: could not fill 'Limite' for {order_type_upper} order")
+
+    # Step 3b: Fill trigger ("Seuil") for stop orders
+    if order_type_upper in ("ASD", "APD") and trigger_price is not None:
+        ok = await _fill_money_field(
+            root,
+            value_eur=trigger_price,
+            candidate_names=("seuil_ordre", "seuil_declenchement", "seuil", "stop_ordre", "trigger"),
+            label_patterns=(re.compile(r"\bSeuil\b", re.I), re.compile(r"d[ée]clenchement", re.I)),
+        )
+        if not ok:
+            print(f"[place_order] WARN: could not fill 'Seuil' for {order_type_upper} order")
 
     if dry_run:
-        print(f"[place_order] dry_run: would {side} qty={qty} type={order_type} limit={limit_price}")
+        print(
+            f"[place_order] dry_run: would {side} qty={qty} type={order_type} "
+            f"seuil={trigger_price} limit={limit_price}"
+        )
         return
 
     # Step 4: Submit — try specific button, then "Acheter/Vendre" fallback, then form.submit
@@ -506,5 +566,9 @@ async def place_order(
             print(f"[place_order] ERROR: all submit methods failed")
             return
 
-    await page.wait_for_timeout(800)  # let the server process and page update
-    print(f"[place_order] submitted {side} qty={qty} type={order_type} limit={limit_price}")
+    # Give the site time to process. Some flows show a JS alert; run.py auto-accepts dialogs.
+    await page.wait_for_timeout(1500)
+    print(
+        f"[place_order] submitted {side} qty={qty} type={order_type} "
+        f"seuil={trigger_price} limit={limit_price}"
+    )

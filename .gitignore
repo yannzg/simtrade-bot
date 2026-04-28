@@ -11,9 +11,6 @@ __pycache__/
 
 # Virtual environments
 .venv/
-venv/
-ENV/
-env/
 
 # Local config (commit config.example.json instead)
 config.json
@@ -24,10 +21,10 @@ diagnose_out.txt
 # Browser / Playwright local state
 .chrome-profile/
 playwright/.cache/
-**/playwright/.cache/
 
 # Generated artifacts (screenshots, debug dumps, etc.)
 artifacts/
 
-# IDE
+# IDE / editors
 .idea/
+.vscode/

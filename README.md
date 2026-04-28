@@ -1,6 +1,6 @@
 # simtrade-bot
 
-UI automation bot (training use) for a browser-based **trading simulator**. It reads the simulator page and can place buy/sell orders according to a simple strategy.
+UI automation bot (training use) for a (Simtrade)[https://www.simtrade.fr/]. It reads the simulator page and can place buy/sell orders according to a simple strategy.
 
 ## Important
 

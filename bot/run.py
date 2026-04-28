@@ -76,6 +76,11 @@ async def main() -> None:
     # Track weighted-average entry price of the current position
     entry_price: float | None = None
     last_pos: int | None = None
+    last_protective_sig: tuple | None = None
+    # Baseline ("no orders") state for relative performance
+    baseline_cash: float | None = None
+    baseline_pos: int | None = None
+    target_pos: int | None = None
 
     try:
         # Auto-accept blocking JS dialogs (alerts/confirm) that can appear on order submission.
@@ -165,6 +170,48 @@ async def main() -> None:
                 continue
             consecutive_empty = 0
 
+            # Establish baseline on first valid snapshot
+            if (
+                baseline_cash is None
+                and snap.cash_eur is not None
+                and snap.titles_qty is not None
+                and (snap.last_price or (snap.recent_prices[0] if snap.recent_prices else None))
+            ):
+                baseline_cash = float(snap.cash_eur)
+                baseline_pos = int(snap.titles_qty)
+                if cfg.target_position_qty is None:
+                    target_pos = baseline_pos
+                else:
+                    target_pos = int(cfg.target_position_qty)
+                print(
+                    json.dumps(
+                        {
+                            "baseline_cash": baseline_cash,
+                            "baseline_pos": baseline_pos,
+                            "target_pos": target_pos,
+                            "position_band_qty": cfg.position_band_qty,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            # Log relative performance (portfolio value vs do-nothing)
+            try:
+                px = snap.last_price or (snap.recent_prices[0] if snap.recent_prices else None)
+                if (
+                    px is not None
+                    and snap.cash_eur is not None
+                    and snap.titles_qty is not None
+                    and baseline_cash is not None
+                    and baseline_pos is not None
+                ):
+                    actual_val = float(snap.cash_eur) + int(snap.titles_qty) * float(px)
+                    base_val = float(baseline_cash) + int(baseline_pos) * float(px)
+                    rel = actual_val - base_val
+                    print(json.dumps({"rel_perf_eur": round(rel, 2), "px": px}, ensure_ascii=False))
+            except Exception:
+                pass
+
             # Update cost-basis tracking whenever position size changes
             if snap.titles_qty is not None:
                 current_pos = snap.titles_qty
@@ -181,12 +228,73 @@ async def main() -> None:
                         entry_price = None
                 last_pos = current_pos
 
+            # Place/update protective orders (stop-loss + optional take-profit)
+            # We keep this separate from the alpha logic so risk control is always active.
+            try:
+                pos_now = snap.titles_qty or 0
+                if (
+                    cfg.protective_orders_enabled
+                    and pos_now > 0
+                    and entry_price is not None
+                    and entry_price > 0
+                ):
+                    stop_type = (cfg.stop_order_type or "ASD").upper()
+                    stop_type = stop_type if stop_type in ("ASD", "APD") else "ASD"
+                    stop_trigger = float(entry_price) * (1.0 - float(cfg.stop_loss_pct))
+                    stop_limit = None
+                    if stop_type == "APD":
+                        off = max(0.0, float(cfg.stop_limit_offset_pct))
+                        stop_limit = stop_trigger * (1.0 - off)
+
+                    tp_limit = None
+                    if cfg.take_profit_order_enabled:
+                        tp_limit = float(entry_price) * (1.0 + float(cfg.take_profit_pct))
+
+                    # Signature prevents re-submitting identical orders every loop.
+                    sig = (
+                        int(pos_now),
+                        round(float(entry_price), 4),
+                        stop_type,
+                        round(stop_trigger, 4),
+                        round(stop_limit, 4) if stop_limit is not None else None,
+                        round(tp_limit, 4) if tp_limit is not None else None,
+                    )
+                    if sig != last_protective_sig:
+                        # Stop order (covers full position)
+                        await place_order(
+                            page,
+                            side="sell",
+                            qty=int(pos_now),
+                            order_type=stop_type,
+                            trigger_price=stop_trigger,
+                            limit_price=stop_limit,
+                            dry_run=cfg.dry_run,
+                        )
+                        # Take-profit limit (also full position; exchange simulator will manage fill)
+                        if tp_limit is not None:
+                            await place_order(
+                                page,
+                                side="sell",
+                                qty=int(pos_now),
+                                order_type="LIM",
+                                limit_price=tp_limit,
+                                dry_run=cfg.dry_run,
+                            )
+                        last_protective_sig = sig
+                elif (snap.titles_qty or 0) == 0:
+                    last_protective_sig = None
+            except Exception as e:
+                print(json.dumps({"protective_error": str(e)}, ensure_ascii=False))
+
             d = decide(
                 snap,
                 fast_ema_alpha=cfg.fast_ema_alpha,
                 slow_ema_alpha=cfg.slow_ema_alpha,
                 momentum_threshold=cfg.momentum_threshold,
                 spread_threshold=cfg.spread_threshold,
+                allowed_order_types=cfg.allowed_order_types,
+                target_position_qty=target_pos,
+                position_band_qty=cfg.position_band_qty,
                 max_order_qty=cfg.max_order_qty,
                 max_position_qty=cfg.max_position_qty,
                 min_cash_reserve_eur=cfg.min_cash_reserve_eur,
@@ -249,6 +357,7 @@ async def main() -> None:
                         side=d.side,
                         qty=d.qty,
                         order_type=d.order_type,
+                        trigger_price=d.trigger_price,
                         limit_price=d.limit_price,
                         dry_run=cfg.dry_run,
                     )

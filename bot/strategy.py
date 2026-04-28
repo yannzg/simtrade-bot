@@ -10,6 +10,7 @@ class Decision:
     side: str  # "buy" | "sell" | "hold"
     qty: int = 0
     order_type: str = "MAR"
+    trigger_price: float | None = None  # "Seuil" for ASD/APD (stop)
     limit_price: float | None = None
     reason: str = ""
 
@@ -21,17 +22,20 @@ def decide(
     slow_ema_alpha: float,
     momentum_threshold: float,
     spread_threshold: float,
+    allowed_order_types: list[str] | None = None,
+    target_position_qty: int | None = None,
+    position_band_qty: int = 0,
     max_order_qty: int,
     max_position_qty: int,
     min_cash_reserve_eur: float,
     stop_loss_pct: float,
-    min_prices: int = 8,
+    min_prices: int = 6,
     take_profit_pct: float = 0.15,
     entry_price: float | None = None,
-    buy_max_price: float = 9.5,
-    sell_min_price: float = 10.5,
+    buy_max_price: float = 10.3,    # hard safety guard only (won't buy above this)
+    sell_min_price: float = 8.0,    # hard safety guard only (won't sell below this)
     sell_trail_pct: float = 0.015,
-    buy_recovery_pct: float = 0.010,
+    buy_recovery_pct: float = 0.003,
 ) -> Decision:
     cash = snap.cash_eur
     pos = snap.titles_qty
@@ -47,74 +51,128 @@ def decide(
     if len(prices) < min_prices:
         return Decision("hold", reason=f"need {min_prices} prices, have {len(prices)}")
 
-    # ── Reference price: use mid-price to avoid spread noise ─────────────────
+    # ── Reference price ───────────────────────────────────────────────────────
     best_bid = snap.best_bid
     best_ask = snap.best_ask
     ref = last
+    rel_spread = None
     if best_bid and best_ask and best_ask > best_bid:
         ref = (best_bid + best_ask) / 2.0
+        if ref > 0:
+            rel_spread = (best_ask - best_bid) / ref
 
-    # ── Emergency stop-loss ───────────────────────────────────────────────────
-    if pos > 0 and entry_price is not None and entry_price > 0:
-        loss_pct = (entry_price - ref) / entry_price
-        if loss_pct >= stop_loss_pct:
-            return Decision("sell", qty=pos, order_type="MAR",
-                            reason=f"stop-loss {loss_pct:.2%} entry={entry_price:.2f}")
+    allowed = [s.upper() for s in (allowed_order_types or ["ML", "LIM", "MAR"])]
+    allowed = [s for s in allowed if s in {"MAR", "LIM", "ML", "ASD", "APD"}]
+    if not allowed:
+        allowed = ["MAR"]
+
+    def _pick_order_type(side: str) -> tuple[str, float | None]:
+        side_u = side.lower()
+        if rel_spread is not None and rel_spread > spread_threshold and "LIM" in allowed:
+            if side_u == "buy" and best_ask:
+                return "LIM", float(best_ask)
+            if side_u == "sell" and best_bid:
+                return "LIM", float(best_bid)
+            return "LIM", float(last)
+        if "ML" in allowed:
+            return "ML", None
+        if "MAR" in allowed:
+            return "MAR", None
+        return allowed[0], None
+
+    # ── EMA momentum ─────────────────────────────────────────────────────────
+    def _ema(plist: list[float], alpha: float) -> float:
+        e = plist[-1]
+        for p in plist[-2::-1]:
+            e = alpha * p + (1 - alpha) * e
+        return e
+
+    fast_ema = _ema(prices, fast_ema_alpha)
+    slow_ema = _ema(prices, slow_ema_alpha)
+    momentum = (fast_ema - slow_ema) / slow_ema if slow_ema > 0 else 0.0
 
     # ── Capacity ──────────────────────────────────────────────────────────────
     max_affordable = int(max(0.0, cash - min_cash_reserve_eur) // last)
     buy_capacity = max(0, min(max_affordable, max_position_qty - pos))
     sell_capacity = pos
 
-    # ── Recent price window (peak and trough detection) ───────────────────────
-    window = prices[:min(len(prices), 20)]
-    p_min = min(window)   # recent trough
-    p_max = max(window)   # recent peak
+    # Relative-performance overlay: trade around a target (baseline) position.
+    # If target_position_qty is provided, we bias decisions so we don't drift far
+    # from that exposure; this tends to improve "relative performance" vs do-nothing.
+    band = max(0, int(position_band_qty))
+    tgt = int(target_position_qty) if target_position_qty is not None else None
+    if tgt is not None:
+        # Hard caps for overlay. Still respect absolute max_position_qty.
+        overlay_min = max(0, tgt - band)
+        overlay_max = min(max_position_qty, tgt + band)
+        buy_capacity = max(0, min(buy_capacity, overlay_max - pos))
+        sell_capacity = max(0, min(sell_capacity, pos - overlay_min))
 
-    # ── SELL logic: trailing sell above sell_min_price ────────────────────────
-    # Conditions:
-    #   1. Price is above sell_min_price (we're in the "sell zone")
-    #   2. Recent peak was also above sell_min_price (confirmed we reached a real high)
-    #   3. Price has pulled back sell_trail_pct% from that peak (peak is in, don't sell early)
-    #      OR price is still AT the peak (in case peak = current price, we wait for pullback)
-    #
-    # Example: peak=11.2, trail=1.5% → sell trigger at 11.2 × (1-0.015) = 11.03
-    # If price goes 10.5→11→11.2 (peak)→11.05→sell at 11.03 ✓
-    # If price goes 10.5→10.6 (peak)→hold because 10.6×0.985=10.44 < sell_min_price
-    if sell_capacity > 0 and last > sell_min_price and p_max > sell_min_price:
+    # ── Rolling window: detect local highs and lows ───────────────────────────
+    # Short window (10 prices) catches quick oscillations like 9.54→10.3.
+    # Long window (20 prices) catches bigger swings like 8.5→11.
+    # We use whichever gives a clearer signal (larger range).
+    short_w = prices[:min(len(prices), 10)]
+    long_w  = prices[:min(len(prices), 20)]
+
+    s_min, s_max = min(short_w), max(short_w)
+    l_min, l_max = min(long_w),  max(long_w)
+
+    # Pick the window with the larger range (more information)
+    if (s_max - s_min) >= (l_max - l_min):
+        p_min, p_max = s_min, s_max
+        win = "short"
+    else:
+        p_min, p_max = l_min, l_max
+        win = "long"
+
+    p_range = p_max - p_min
+
+    if p_range < 0.15:
+        return Decision("hold", reason=f"range too tight ({p_range:.2f}), waiting for move")
+
+    price_pct = (last - p_min) / p_range  # 0=at min, 1=at max
+    meta = f"pct={price_pct:.2f} [{p_min:.2f}-{p_max:.2f}] win={win} last={last:.2f}"
+
+    # ── SELL: trailing from the recent peak ───────────────────────────────────
+    # Conditions (all must hold):
+    #   • above entry price — never sell at a loss
+    #   • price in top portion of recent range (price_pct ≥ 0.45)
+    #   • pulled back sell_trail_pct% from peak — confirms peak is in
+    #   • EMA momentum fading (fast_ema losing its lead) — trend confirming reversal
+    sell_floor = max(sell_min_price, entry_price) if entry_price else sell_min_price
+    if sell_capacity > 0 and last > sell_floor:
         trail_trigger = p_max * (1.0 - sell_trail_pct)
-        pullback_enough = last <= trail_trigger
-        if pullback_enough:
-            qty = min(max_order_qty, sell_capacity)
+        at_or_past_peak = last <= trail_trigger and price_pct >= 0.45
+        ema_topping = momentum < momentum_threshold
+        if at_or_past_peak and ema_topping:
+            qty = min(sell_capacity, max_order_qty)
+            ot, lim = _pick_order_type("sell")
             return Decision(
-                "sell", qty=qty, order_type="MAR",
-                reason=f"SELL-TRAIL peak={p_max:.2f} trigger={trail_trigger:.2f} last={last:.2f}",
-            )
+                "sell",
+                qty=qty,
+                order_type=ot,
+                limit_price=lim,
+                reason=f"SELL-TRAIL peak={p_max:.2f} trig={trail_trigger:.2f} mom={momentum:.4f} {meta}")
 
-    # ── BUY logic: confirmed bounce below buy_max_price ───────────────────────
-    # Conditions:
-    #   1. Price is below buy_max_price (we're in the "buy zone")
-    #   2. Recent trough was also below buy_max_price (confirmed we hit a real low)
-    #   3. Price has bounced buy_recovery_pct% above that trough (bottom confirmed, not falling knife)
-    #
-    # Example: trough=8.5, recovery=1% → buy trigger at 8.5 × 1.01 = 8.585
-    # If price goes 9.5→8.8→8.5 (trough)→8.56→buy at 8.585 ✓
-    # If price is 9.4 and falling (trough=9.4) → buy trigger=9.494, hold until bounce confirmed
-    if buy_capacity > 0 and last < buy_max_price and p_min < buy_max_price:
+    # ── BUY: confirmed bounce from the recent trough ──────────────────────────
+    # Conditions (all must hold):
+    #   • price near actual bottom of recent range (price_pct ≤ 0.25) — tight zone
+    #   • price bounced buy_recovery_pct% above trough — confirms floor is in
+    #   • EMA momentum turning up (fast_ema gaining vs slow) — trend confirming reversal
+    #   • hard guard: never buy above buy_max_price
+    if buy_capacity > 0 and last < buy_max_price:
         recovery_trigger = p_min * (1.0 + buy_recovery_pct)
-        bounced_enough = last >= recovery_trigger
-        if bounced_enough:
-            qty = min(max_order_qty, buy_capacity)
+        at_trough = last >= recovery_trigger and price_pct <= 0.25
+        ema_bottoming = momentum > -momentum_threshold
+        if at_trough and ema_bottoming:
+            qty = min(buy_capacity, max_order_qty)
+            ot, lim = _pick_order_type("buy")
             return Decision(
-                "buy", qty=qty, order_type="MAR",
-                reason=f"BUY-BOUNCE trough={p_min:.2f} trigger={recovery_trigger:.2f} last={last:.2f}",
-            )
+                "buy",
+                qty=qty,
+                order_type=ot,
+                limit_price=lim,
+                reason=f"BUY-BOUNCE trough={p_min:.2f} trig={recovery_trigger:.2f} mom={momentum:.4f} {meta}")
 
-    return Decision(
-        "hold",
-        reason=(
-            f"last={last:.2f} | "
-            f"buy: need <{buy_max_price} bounce from {p_min:.2f} (>{p_min*(1+buy_recovery_pct):.2f}) | "
-            f"sell: need >{sell_min_price} pullback from {p_max:.2f} (<{p_max*(1-sell_trail_pct):.2f})"
-        ),
-    )
+    return Decision("hold", reason=meta)
