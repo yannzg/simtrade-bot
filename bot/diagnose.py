@@ -8,7 +8,7 @@ from time import time
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from .config import load_config
-from .page import read_snapshot
+from .page import pick_best_trading_page, read_news_ticker, read_snapshot
 
 
 async def _dump_pages(context: BrowserContext, out_dir: Path) -> None:
@@ -72,7 +72,20 @@ async def main() -> None:
 
     async with async_playwright() as pw:
         if cfg.use_existing_chrome:
-            browser = await pw.chromium.connect_over_cdp(cfg.cdp_url)
+            try:
+                browser = await pw.chromium.connect_over_cdp(cfg.cdp_url)
+            except Exception as e:
+                raise SystemExit(
+                    "Could not connect to Chrome on "
+                    f"{cfg.cdp_url!r} ({e}).\n\n"
+                    "Start Chrome first (from the project root):\n"
+                    '  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \\\n'
+                    "    --remote-debugging-port=9222 \\\n"
+                    '    --user-data-dir="$PWD/.chrome-profile"\n\n'
+                    "Then log in, open a running simulation on the Trading page, and re-run:\n"
+                    "  python -m bot.diagnose\n\n"
+                    "See docs/PROCESS.md for details."
+                ) from e
             # Don't assume the first context/page is the one with the simulator.
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             page = context.pages[0] if context.pages else await context.new_page()
@@ -109,15 +122,21 @@ async def main() -> None:
                 except Exception:
                     pass
 
-            # Pick the most relevant page among all contexts/pages.
-            chosen = page
-            for _, _, _, p in caps:
-                if await _page_has_trading_text(p):
-                    chosen = p
-                    break
+            chosen = await pick_best_trading_page(browser, page)
 
         snap = await read_snapshot(chosen)
         print(json.dumps(snap.__dict__, ensure_ascii=False, indent=2))
+
+        news = await read_news_ticker(chosen)
+        print(json.dumps(
+            {
+                "news_visible_text": news.visible_text,
+                "news_items": list(news.items),
+                "news_fingerprint": news.fingerprint,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ))
 
         # --- Dump order form HTML so we can write precise selectors ---
         print("\n=== ORDER FORM DIAGNOSIS ===")

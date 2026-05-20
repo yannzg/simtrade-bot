@@ -9,7 +9,16 @@ from time import monotonic
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
 from .config import BotConfig, load_config
-from .page import ensure_on_trading_page, get_trading_url, place_order, read_snapshot
+from .news_strategy import decide_from_news_batch
+from .page import (
+    ensure_on_trading_page,
+    get_trading_url,
+    pick_best_trading_page,
+    place_order,
+    read_news_ticker,
+    read_snapshot,
+)
+from .session import apply_rel_perf_guard, load_sim_brief, relative_performance_eur
 from .strategy import decide
 
 
@@ -24,45 +33,6 @@ async def _connect_browser(cfg: BotConfig) -> tuple[Playwright, Browser, Browser
     context = await browser.new_context()
     page = await context.new_page()
     return pw, browser, context, page
-
-
-async def _pick_trading_page(context: BrowserContext, fallback: Page) -> Page:
-    # Prefer an already-open tab that contains trading UI text.
-    for p in context.pages:
-        try:
-            body = await p.locator("body").inner_text(timeout=1200)
-        except Exception:
-            continue
-        if any(
-            key in body
-            for key in (
-                "Passer un ordre",
-                "Carnet d'ordres",
-                "Dernières transactions",
-                "Cash disponible",
-                "Tous les ordres",
-            )
-        ):
-            return p
-    return fallback
-
-
-async def _pick_trading_page_any_context(browser: Browser, fallback: Page) -> Page:
-    # CDP can expose multiple contexts; search all of them.
-    for ctx in browser.contexts:
-        p = ctx.pages[0] if ctx.pages else None
-        if p is None:
-            continue
-        chosen = await _pick_trading_page(ctx, p)
-        if chosen is not p or chosen is fallback:
-            # chosen is either a trading page or the context's first page
-            try:
-                body = await chosen.locator("body").inner_text(timeout=800)
-            except Exception:
-                continue
-            if any(k in body for k in ("Passer un ordre", "Carnet d'ordres", "Dernières transactions", "Cash disponible", "Tous les ordres")):
-                return chosen
-    return fallback
 
 
 async def main() -> None:
@@ -106,7 +76,7 @@ async def main() -> None:
                 pass
 
         if cfg.use_existing_chrome:
-            page = await _pick_trading_page_any_context(browser, page)
+            page = await pick_best_trading_page(browser, page)
         else:
             await page.goto(cfg.url, wait_until="domcontentloaded")
             await page.wait_for_timeout(600)
@@ -128,18 +98,112 @@ async def main() -> None:
                 }))
             }));
         }""")
+        for form in form_info:
+            for field in form.get("fields", []):
+                if (field.get("type") or "").lower() == "password":
+                    field["value"] = "***"
         print(f"[form-diag] forms={json.dumps(form_info, ensure_ascii=False)}")
 
-        last_action_t = 0.0
+        sim_brief = await load_sim_brief(
+            browser, page, read_intro=cfg.read_intro_at_start
+        )
+        rel_soft_cap = cfg.rel_perf_soft_cap_eur
+        if sim_brief.expected_rel_max_eur is not None:
+            rel_soft_cap = min(rel_soft_cap, sim_brief.expected_rel_max_eur * 0.85)
+        print(
+            json.dumps(
+                {
+                    "session": {
+                        "code_scenario": sim_brief.code_scenario,
+                        "id_simulation": sim_brief.id_simulation,
+                        "intro_source": sim_brief.intro_source,
+                        "intro_url": sim_brief.intro_url,
+                        "title": sim_brief.title,
+                        "objective": sim_brief.objective_line,
+                        "expected_rel_perf_eur": [
+                            sim_brief.expected_rel_min_eur,
+                            sim_brief.expected_rel_max_eur,
+                        ],
+                        "rel_perf_soft_cap_eur": rel_soft_cap,
+                        "goal": "maximize relative performance vs baseline (first snapshot)",
+                    }
+                },
+                ensure_ascii=False,
+            )
+        )
+
+        last_action_t = monotonic()
         consecutive_empty = 0
         signal_streak = 0   # consecutive polls where signal exceeded threshold
         last_signal_side = ""
+        seen_news: set[str] = set()
+        last_news_fp = ""
+        traded_news: set[str] = set()
+        buy_max_price = cfg.buy_max_price
+        sell_min_price = cfg.sell_min_price
+        price_bounds_set = False
         while True:
             # IMPORTANT: Don't keep re-picking tabs every loop; it can switch to
             # a non-trading page and we lose the order form. Stay on the current page.
 
             snap = await read_snapshot(page)
             print(f"[snap] price={snap.last_price} cash={snap.cash_eur} pos={snap.titles_qty} prices={len(snap.recent_prices)} bid={snap.best_bid} ask={snap.best_ask}")
+
+            # Scale technical price guards once (BDF ~120€; config may still say 11/8).
+            if (
+                not price_bounds_set
+                and cfg.auto_price_bounds
+                and snap.last_price
+                and snap.last_price > 20
+            ):
+                buy_max_price = snap.last_price * 2.0
+                sell_min_price = snap.last_price * 0.3
+                price_bounds_set = True
+                print(
+                    json.dumps(
+                        {
+                            "auto_price_bounds": True,
+                            "buy_max_price": buy_max_price,
+                            "sell_min_price": sell_min_price,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            # News ticker: poll every loop; accumulate new headlines across the ~5 min run.
+            fresh_news_lines: list[str] = []
+            try:
+                news = await read_news_ticker(page)
+                if news.fingerprint != last_news_fp:
+                    last_news_fp = news.fingerprint
+                    candidates = list(news.items)
+                    if not candidates and news.visible_text:
+                        candidates = [news.visible_text]
+                    for line in candidates:
+                        if line not in seen_news:
+                            seen_news.add(line)
+                            fresh_news_lines.append(line)
+                            print(
+                                json.dumps(
+                                    {
+                                        "news_new": line,
+                                        "news_count": len(seen_news),
+                                        "news_all": sorted(seen_news),
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            )
+            except Exception as e:
+                print(json.dumps({"news_error": str(e)}, ensure_ascii=False))
+
+            if fresh_news_lines and any(
+                "fin de la simulation" in ln.lower()
+                or "fermeture du marché" in ln.lower()
+                or "fermeture du marche" in ln.lower()
+                for ln in fresh_news_lines
+            ):
+                print("[run] Simulation ended (market close headline) — stopping bot.")
+                break
 
             # If key fields are missing we're probably on the wrong page — navigate back
             if snap.cash_eur is None and snap.titles_qty is None and not snap.recent_prices:
@@ -151,6 +215,9 @@ async def main() -> None:
                 except Exception:
                     pass
                 if consecutive_empty >= 3:
+                    if "statutSimulation=FN" in page.url or "simulations_analyse.php" in page.url:
+                        print("[run] Simulation finished (analysis page) — stopping bot.")
+                        break
                     print("[run] On wrong page (no trading data) — re-navigating to trading page")
                     if locked_trading_url:
                         try:
@@ -162,7 +229,7 @@ async def main() -> None:
                     # If still wrong after navigation, re-lock to the best trading tab once.
                     if cfg.use_existing_chrome:
                         try:
-                            page = await _pick_trading_page_any_context(browser, page)
+                            page = await pick_best_trading_page(browser, page)
                         except Exception:
                             pass
                     consecutive_empty = 0
@@ -302,35 +369,107 @@ async def main() -> None:
                 min_prices=cfg.min_prices,
                 take_profit_pct=cfg.take_profit_pct,
                 entry_price=entry_price,
-                buy_max_price=cfg.buy_max_price,
-                sell_min_price=cfg.sell_min_price,
+                buy_max_price=buy_max_price,
+                sell_min_price=sell_min_price,
                 sell_trail_pct=cfg.sell_trail_pct,
                 buy_recovery_pct=cfg.buy_recovery_pct,
             )
 
+            # News rules override technical hold — LLM interprets any language / scenario.
+            persist_needed = cfg.signal_persistence
+            if cfg.news_trading_enabled and fresh_news_lines:
+                actionable = [ln for ln in fresh_news_lines if ln not in traded_news]
+                if actionable:
+                    nd = await decide_from_news_batch(
+                        actionable,
+                        snap,
+                        max_order_qty=cfg.max_order_qty,
+                        max_position_qty=cfg.max_position_qty,
+                        min_cash_reserve_eur=cfg.min_cash_reserve_eur,
+                        sim_context=sim_brief.objective_line or "",
+                        api_key=cfg.anthropic_api_key,
+                        model=cfg.llm_news_model,
+                    )
+                    if nd.side in ("buy", "sell") and nd.qty > 0:
+                        d = nd
+                        persist_needed = cfg.news_signal_persistence
+                        signal_streak = persist_needed
+                        last_signal_side = d.side
+
+            rel_eur: float | None = None
+            try:
+                px = snap.last_price or (snap.recent_prices[0] if snap.recent_prices else None)
+                if (
+                    px is not None
+                    and snap.cash_eur is not None
+                    and snap.titles_qty is not None
+                    and baseline_cash is not None
+                    and baseline_pos is not None
+                ):
+                    rel_eur = relative_performance_eur(
+                        float(snap.cash_eur),
+                        int(snap.titles_qty),
+                        float(px),
+                        float(baseline_cash),
+                        int(baseline_pos),
+                    )
+            except Exception:
+                pass
+
+            if cfg.rel_perf_focus:
+                d = apply_rel_perf_guard(
+                    d,
+                    rel_perf_eur=rel_eur,
+                    soft_cap_eur=rel_soft_cap,
+                    floor_eur=cfg.rel_perf_floor_eur,
+                )
+
             print(f"[decide] {d.side} qty={d.qty} reason={d.reason}")
 
-            # Signal persistence: require the same direction for N consecutive polls
-            # before committing to a trade — filters out noise spikes
-            if d.side in ("buy", "sell"):
+            # Signal persistence for technical signals (news sets streak above).
+            if d.side in ("buy", "sell") and not d.reason.startswith("news:"):
                 if d.side == last_signal_side:
                     signal_streak += 1
                 else:
                     signal_streak = 1
                     last_signal_side = d.side
-            else:
+            elif d.side not in ("buy", "sell"):
                 signal_streak = 0
                 last_signal_side = ""
 
             now = monotonic()
             should_act = (
                 d.side in ("buy", "sell")
-                and signal_streak >= cfg.signal_persistence
+                and d.qty > 0
+                and signal_streak >= persist_needed
                 and (now - last_action_t) >= cfg.min_trade_interval_s
             )
+            if d.side in ("buy", "sell") and d.qty > 0 and not should_act:
+                print(
+                    f"[skip] side={d.side} streak={signal_streak}/{persist_needed} "
+                    f"interval={now - last_action_t:.1f}s/{cfg.min_trade_interval_s}s"
+                )
+            if (
+                should_act
+                and d.side == "buy"
+                and baseline_pos is not None
+                and snap.titles_qty is not None
+                and int(snap.titles_qty) - int(baseline_pos) >= cfg.max_shares_above_baseline
+            ):
+                print(
+                    json.dumps(
+                        {
+                            "skip_buy": True,
+                            "reason": f"already +{int(snap.titles_qty) - int(baseline_pos)} shares vs baseline (cap {cfg.max_shares_above_baseline})",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                should_act = False
+
             if should_act:
-                # Human-like pause before touching the form (1–3 s)
-                await page.wait_for_timeout(random.randint(1000, 3000))
+                if cfg.pre_order_delay_ms > 0:
+                    await page.wait_for_timeout(cfg.pre_order_delay_ms)
                 print(
                     json.dumps(
                         {
@@ -363,6 +502,10 @@ async def main() -> None:
                     )
                 except Exception as exc:
                     print(json.dumps({"order_error": str(exc)}, ensure_ascii=False))
+                else:
+                    if d.reason.startswith("news:"):
+                        for line in fresh_news_lines:
+                            traded_news.add(line)
                 last_action_t = monotonic()
 
             # Jittered poll interval: ±30% of base so timing is never perfectly regular

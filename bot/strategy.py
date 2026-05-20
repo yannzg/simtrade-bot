@@ -107,6 +107,9 @@ def decide(
         overlay_max = min(max_position_qty, tgt + band)
         buy_capacity = max(0, min(buy_capacity, overlay_max - pos))
         sell_capacity = max(0, min(sell_capacity, pos - overlay_min))
+        # Already long vs baseline: let news drive adds; block discretionary dip-buys.
+        if pos > overlay_max:
+            buy_capacity = 0
 
     # ── Rolling window: detect local highs and lows ───────────────────────────
     # Short window (10 prices) catches quick oscillations like 9.54→10.3.
@@ -128,7 +131,7 @@ def decide(
 
     p_range = p_max - p_min
 
-    if p_range < 0.15:
+    if p_range < 0.05:
         return Decision("hold", reason=f"range too tight ({p_range:.2f}), waiting for move")
 
     price_pct = (last - p_min) / p_range  # 0=at min, 1=at max
@@ -143,7 +146,7 @@ def decide(
     sell_floor = max(sell_min_price, entry_price) if entry_price else sell_min_price
     if sell_capacity > 0 and last > sell_floor:
         trail_trigger = p_max * (1.0 - sell_trail_pct)
-        at_or_past_peak = last <= trail_trigger and price_pct >= 0.45
+        at_or_past_peak = last <= trail_trigger and price_pct >= 0.40
         ema_topping = momentum < momentum_threshold
         if at_or_past_peak and ema_topping:
             qty = min(sell_capacity, max_order_qty)
@@ -163,7 +166,7 @@ def decide(
     #   • hard guard: never buy above buy_max_price
     if buy_capacity > 0 and last < buy_max_price:
         recovery_trigger = p_min * (1.0 + buy_recovery_pct)
-        at_trough = last >= recovery_trigger and price_pct <= 0.25
+        at_trough = last >= recovery_trigger and price_pct <= 0.30
         ema_bottoming = momentum > -momentum_threshold
         if at_trough and ema_bottoming:
             qty = min(buy_capacity, max_order_qty)

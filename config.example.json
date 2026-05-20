@@ -11,6 +11,7 @@
   "min_cash_reserve_eur": 200,
   "target_position_qty": null,
   "position_band_qty": 300,
+  "max_shares_above_baseline": 350,
   "fast_ema_alpha": 0.4,
   "slow_ema_alpha": 0.15,
   "momentum_threshold": 0.02,
@@ -21,7 +22,17 @@
   "stop_limit_offset_pct": 0.003,
   "take_profit_order_enabled": true,
   "stop_loss_pct": 0.05,
-  "min_trade_interval_s": 15.0,
-  "signal_persistence": 3,
-  "min_prices": 8
+  "min_trade_interval_s": 5.0,
+  "signal_persistence": 1,
+  "news_signal_persistence": 1,
+  "news_trading_enabled": true,
+  "min_prices": 8,
+  "auto_price_bounds": true,
+  "buy_max_price": 9999.0,
+  "sell_min_price": 0.0,
+  "pre_order_delay_ms": 200,
+  "read_intro_at_start": true,
+  "rel_perf_focus": true,
+  "rel_perf_soft_cap_eur": 8500,
+  "rel_perf_floor_eur": -1500
 }

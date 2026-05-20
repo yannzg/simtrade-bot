@@ -22,8 +22,90 @@ class MarketSnapshot:
     recent_prices: list[float]  # index 0 = most recent transaction
 
 
+@dataclass(frozen=True)
+class NewsTickerSnapshot:
+    """Visible scrolling headlines under the Marché bar on Trading."""
+
+    items: tuple[str, ...]  # normalized lines from <li> nodes (may be 1–3 at a time)
+    visible_text: str  # joined text of #ticker01 (for change detection)
+    fingerprint: str  # stable hash of visible_text
+
+
 def _normalize(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
+
+
+_TICKER_LI_SKIP = frozenset({"*", "* *", "* * *"})
+
+
+def _clean_ticker_line(raw: str) -> str | None:
+    t = _normalize(raw.replace("\xa0", " ").replace("\u202f", " "))
+    if not t:
+        return None
+    # Separator bullets (red asterisks in the marquee)
+    if re.fullmatch(r"\*+\s*", t):
+        return None
+    if t in _TICKER_LI_SKIP:
+        return None
+    return t
+
+
+async def read_news_ticker(page: Page) -> NewsTickerSnapshot:
+    """
+    Read the SimTrade news marquee on the Trading page.
+
+    DOM (confirmed): #simulation_bandeau_Defilant > #ticker01.newsticker > li
+    Only a few <li> are mounted at once; the bot should poll and accumulate
+    changes across the run (see fingerprint).
+    """
+    items: list[str] = []
+    visible_text = ""
+
+    async def _read_scope(scope: Any) -> bool:
+        nonlocal items, visible_text
+        band = scope.locator("#simulation_bandeau_Defilant").first
+        ticker = scope.locator("#ticker01.newsticker, ul#ticker01").first
+        target = ticker if await ticker.count() else band
+        if not await target.count():
+            return False
+        try:
+            visible_text = _normalize(await target.inner_text(timeout=800))
+        except Exception:
+            visible_text = ""
+        try:
+            lis = target.locator("li")
+            n = await lis.count()
+            for i in range(n):
+                try:
+                    line = _clean_ticker_line(await lis.nth(i).inner_text(timeout=400))
+                except Exception:
+                    line = None
+                if line:
+                    items.append(line)
+        except Exception:
+            pass
+        return bool(visible_text or items)
+
+    # Ticker is often in the top chrome outside the trading iframe.
+    for scope in (page, await _best_root(page)):
+        if await _read_scope(scope):
+            break
+
+    if not items and visible_text:
+        # Fallback: split on red-bullet separators if <li> parse failed
+        chunks = re.split(r"\s*\*\s*", visible_text)
+        for c in chunks:
+            line = _clean_ticker_line(c)
+            if line:
+                items.append(line)
+
+    joined = visible_text or " | ".join(items)
+    fingerprint = str(hash(joined))
+    return NewsTickerSnapshot(
+        items=tuple(items),
+        visible_text=joined,
+        fingerprint=fingerprint,
+    )
 
 
 async def _find_table_near_text(root: Any, pattern: re.Pattern[str]) -> Locator | None:
@@ -215,6 +297,48 @@ async def get_trading_url(page: Page) -> str | None:
         return origin + _TRADING_PATH + f"?idSimulation={id_sim}"
     except Exception:
         return None
+
+
+async def _page_trading_score(page: Page) -> int:
+    """Higher = better active Trading tab. Rejects Analyse/DevTools."""
+    try:
+        url = (page.url or "").lower()
+    except Exception:
+        url = ""
+    if url.startswith("devtools:") or "analyse.php" in url:
+        return 0
+    score = 1
+    if "simulations_trading.php" in url:
+        score += 20
+    try:
+        snap = await read_snapshot(page)
+        if snap.cash_eur is not None and snap.titles_qty is not None:
+            score += 100
+        if snap.recent_prices:
+            score += 10
+        if snap.best_bid and snap.best_ask:
+            score += 5
+    except Exception:
+        pass
+    return score
+
+
+async def pick_best_trading_page(browser: Any, fallback: Page) -> Page:
+    """Pick the open tab that is actually on a live Trading UI."""
+    best = fallback
+    best_score = -1
+    for ctx in browser.contexts:
+        for p in ctx.pages:
+            sc = await _page_trading_score(p)
+            if sc > best_score:
+                best_score = sc
+                best = p
+    if best_score > 0:
+        try:
+            print(f"[nav] Using tab score={best_score} url={best.url}")
+        except Exception:
+            pass
+    return best
 
 
 async def _best_root(page: Page) -> Any:

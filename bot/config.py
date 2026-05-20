@@ -28,6 +28,8 @@ class BotConfig(BaseModel):
     # while staying close to the do-nothing exposure.
     target_position_qty: int | None = None  # default: initial position on first snapshot
     position_band_qty: int = 300  # allowed deviation from target position before forcing buy/sell bias
+    # Relative perf: do-nothing keeps starting cash + shares. Don't deploy all cash into extra shares.
+    max_shares_above_baseline: int = 350
 
     # EMA sensitivity: fast reacts quickly, slow anchors the trend
     fast_ema_alpha: float = 0.4
@@ -49,7 +51,8 @@ class BotConfig(BaseModel):
     # If enabled, when holding a position the bot will place:
     # - a stop order (ASD or APD) based on entry_price and stop_loss_pct
     # - optionally a take-profit limit order (LIM) based on entry_price and take_profit_pct
-    protective_orders_enabled: bool = True
+    # Stop orders on every loop often hurt SimTrade relative-performance sims.
+    protective_orders_enabled: bool = False
     stop_order_type: str = "ASD"  # "ASD" (stop market) or "APD" (stop-limit)
     # For APD (stop-limit), set the limit slightly BELOW the trigger for sells so it still fills.
     # Example: 0.003 means limit = trigger * (1 - 0.003).
@@ -63,22 +66,44 @@ class BotConfig(BaseModel):
     take_profit_pct: float = 0.04
 
     # Minimum seconds between any two trades (prevents overtrading / spread bleed)
-    min_trade_interval_s: float = 15.0
+    min_trade_interval_s: float = 2.0
 
-    # Number of consecutive polls the signal must stay above threshold before acting
-    signal_persistence: int = 3
+    # Number of consecutive polls the technical signal must repeat before acting
+    signal_persistence: int = 1
+
+    # News headlines act faster (1 = trade on first poll with a news rule match)
+    news_signal_persistence: int = 1
+    news_trading_enabled: bool = True
 
     # Minimum number of recent prices required before the strategy acts
     min_prices: int = 8
 
-    # Hard price thresholds: only buy below this, only sell above this
-    buy_max_price: float = 9.5
-    sell_min_price: float = 10.5
+    # Hard price guards for technical strategy (BDF ~120€ needs ~120 not 11).
+    # When auto_price_bounds=true, scaled from live price on first snapshot.
+    auto_price_bounds: bool = True
+    buy_max_price: float = 9999.0
+    sell_min_price: float = 0.0
+
+    # Delay before clicking Acheter/Vendre (0 = fastest)
+    pre_order_delay_ms: int = 200
+
+    # Read Présentation page once at start (side tab) for expected rel. perf range + objective.
+    read_intro_at_start: bool = True
+
+    # Optimize for SimTrade relative performance (70% of grade).
+    rel_perf_focus: bool = True
+    # Stop new buys when already this far ahead of do-nothing baseline (intro often cites 0–10k €).
+    rel_perf_soft_cap_eur: float = 8500.0
+    rel_perf_floor_eur: float = -1500.0
 
     # Trailing: sell after price pulls back this % from the recent peak (captures more upside)
     # Trailing: buy after price bounces this % from the recent trough (avoids catching falling knife)
     sell_trail_pct: float = 0.015
     buy_recovery_pct: float = 0.010
+
+    # LLM-powered news interpretation (uses ANTHROPIC_API_KEY env var if not set here)
+    anthropic_api_key: str | None = None
+    llm_news_model: str = "claude-haiku-4-5-20251001"
 
 
 def load_config(config_path: str | Path) -> BotConfig:
