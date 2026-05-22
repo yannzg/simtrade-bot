@@ -28,8 +28,20 @@ class SimBrief:
         parts: list[str] = []
         if self.objective_line:
             parts.append(f"Objective: {self.objective_line}")
-        if self.intro_hints and self.intro_hints.summary_for_llm:
-            parts.append(self.intro_hints.summary_for_llm)
+        if self.intro_hints:
+            if self.intro_hints.ticker_name or self.intro_hints.ticker_code:
+                ticker = self.intro_hints.ticker_name or ""
+                if self.intro_hints.ticker_code:
+                    ticker = (
+                        f"{ticker} ({self.intro_hints.ticker_code})".strip()
+                        if ticker
+                        else self.intro_hints.ticker_code
+                    )
+                parts.append(f"Ticker: {ticker}")
+            if self.intro_hints.market_efficiency:
+                parts.append(f"Market: {self.intro_hints.market_efficiency}")
+            if self.intro_hints.summary_for_llm:
+                parts.append(self.intro_hints.summary_for_llm)
         return "\n".join(parts)
 
 

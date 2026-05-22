@@ -364,6 +364,89 @@ async def _best_root(page: Page) -> Any:
     return page
 
 
+async def _read_hidden_form_fields(root: Any) -> dict[str, str]:
+    try:
+        return await root.evaluate(
+            """() => {
+                const pick = (name) => document.querySelector(`[name='${name}']`)?.value ?? "";
+                return {
+                    montant_cash_disponible: pick("montant_cash_disponible"),
+                    nb_titres_disponibles: pick("nb_titres_disponibles"),
+                    cours_transaction: pick("cours_transaction"),
+                };
+            }"""
+        )
+    except Exception:
+        return {}
+
+
+def is_trading_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "simulations_trading.php" in u and "idsimulation=" in u
+
+
+async def probe_trading_data(page: Page) -> MarketSnapshot | None:
+    """
+    Lightweight readiness check (hidden form fields only). Does not scrape tables/charts.
+    """
+    root = await _best_root(page)
+    form = await _read_hidden_form_fields(root)
+    cash = parse_euro_number(form.get("montant_cash_disponible", ""))
+    pos = parse_int(form.get("nb_titres_disponibles", ""))
+    price = parse_euro_number(form.get("cours_transaction", ""))
+    if cash is None or pos is None or price is None or price <= 0:
+        return None
+    return MarketSnapshot(
+        last_price=price,
+        gain_eur=None,
+        cash_eur=cash,
+        titles_qty=pos,
+        best_bid=None,
+        best_ask=None,
+        recent_prices=[price],
+    )
+
+
+async def wait_for_trading_ready(
+    page: Page,
+    *,
+    timeout_s: float = 12.0,
+    poll_ms: int = 1000,
+) -> MarketSnapshot | None:
+    """
+    Wait until hidden order-form fields are populated. Never navigates.
+    Uses asyncio.sleep between probes so we do not hammer the page via CDP.
+    """
+    import asyncio
+    import time
+
+    if timeout_s <= 0:
+        return await probe_trading_data(page)
+
+    deadline = time.monotonic() + timeout_s
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        snap = await probe_trading_data(page)
+        if snap is not None:
+            print(
+                f"[run] Trading ready after {attempt} poll(s): "
+                f"price={snap.last_price} cash={snap.cash_eur} pos={snap.titles_qty}"
+            )
+            return snap
+        if attempt == 1 or attempt % 5 == 0:
+            print(
+                f"[run] Waiting for sim data ({attempt}) — "
+                "in Chrome: Lancer la simulation, then let the timeline run (play / vitesse)."
+            )
+        await asyncio.sleep(poll_ms / 1000.0)
+    print(
+        "[run] WARN: Sim data not ready yet — continuing anyway (no page reload). "
+        "Start the timeline in Chrome if charts are empty."
+    )
+    return None
+
+
 async def read_snapshot(page: Page, *, max_recent_trades: int = 20) -> MarketSnapshot:
     root = await _best_root(page)
     body_text = _normalize(await root.locator("body").inner_text())
@@ -452,6 +535,20 @@ async def read_snapshot(page: Page, *, max_recent_trades: int = 20) -> MarketSna
                         p = parse_euro_number(r[cours_idx])
                         if p is not None and p > 0:
                             recent_prices.append(p)
+    except Exception:
+        pass
+
+    # Hidden order form (populated once the sim timeline is running; UI may still show "...").
+    try:
+        form = await _read_hidden_form_fields(root)
+        if cash_eur is None and form.get("montant_cash_disponible"):
+            cash_eur = parse_euro_number(form["montant_cash_disponible"])
+        if titles_qty is None and form.get("nb_titres_disponibles"):
+            titles_qty = parse_int(form["nb_titres_disponibles"])
+        if last_price is None and form.get("cours_transaction"):
+            last_price = parse_euro_number(form["cours_transaction"])
+        if last_price and not recent_prices:
+            recent_prices = [last_price]
     except Exception:
         pass
 

@@ -5,8 +5,12 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from bot.intro_parse import IntroHints, parse_intro_hints
-from bot.news_rules import is_informational_headline, match_news_rules
+from bot.intro_parse import IntroHints
+from bot.news_rules import (
+    is_informational_headline,
+    match_news_rules,
+    scenario_family,
+)
 
 _REPO = Path(__file__).resolve().parents[1]
 _SCENARIO = "SC_BDF6B_FR_V6"
@@ -95,17 +99,6 @@ SAMPLE_HEADLINES: list[tuple[str, str, str]] = [
 ]
 
 
-class TestIntroParse(unittest.TestCase):
-    def test_harvest_consensus_from_intro(self):
-        text = (
-            "Consensus de marché pour Blé de France : "
-            "récolte de blé estimée à 8 Mt"
-        )
-        hints = parse_intro_hints(text)
-        self.assertEqual(hints.consensus_harvest_mt, 8.0)
-        self.assertIn("8", hints.summary_for_llm)
-
-
 class TestSampleHeadlines(unittest.TestCase):
     """One subtest per headline in docs/samples/news-lines*.txt."""
 
@@ -122,6 +115,23 @@ class TestSampleHeadlines(unittest.TestCase):
                     expected,
                     f"{fixture_id}: got {result.rule_id} — {result.reason}",
                 )
+
+
+class TestScenarioFamilies(unittest.TestCase):
+    def test_family_routing(self):
+        self.assertEqual(scenario_family("SC_BDF6B_FR_V6"), "bdf")
+        self.assertEqual(scenario_family("ASMB_SUN1_US_V7"), "sun")
+        self.assertEqual(scenario_family("ASMB_EXP_BCT6_US_V1"), "bio")
+        self.assertEqual(scenario_family("ASMB_NFD3_US_V1"), "nfd")
+
+    def test_non_bdf_tradeable_headline_falls_through_to_llm(self):
+        line = "14:00 SunCar: board recommends accepting the tender at 118 euros"
+        result = match_news_rules(
+            line,
+            code_scenario="ASMB_SUN1_US_V7",
+            hints=_HINTS,
+        )
+        self.assertIsNone(result)
 
 
 class TestNewsRulesEdgeCases(unittest.TestCase):

@@ -30,3 +30,15 @@ def make_run_log_path(id_simulation: str | None) -> Path | None:
     if not id_simulation:
         return None
     return Path("artifacts") / f"run-{id_simulation}.jsonl"
+
+
+def news_source_from_reason(reason: str) -> str:
+    """Classify news decision provenance for JSONL / postmortem."""
+    r = reason or ""
+    if "news(rule:" in r:
+        return "rule"
+    if "news(vertex)" in r or "news(llm)" in r:
+        return "llm"
+    if r.startswith("news:") or r.startswith("news("):
+        return "hold"
+    return "other"

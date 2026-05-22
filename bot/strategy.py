@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+"""
+Technical layer (range / EMA / trailing).
+
+Priority in run.py: news rules + LLM override technical signals when fresh headlines
+match; technical fills quiet periods and harvests swings without fighting news sells.
+Relative-perf guards (session.apply_rel_perf_guard) apply after both layers merge.
+"""
+
 import statistics
 from dataclasses import dataclass
 
@@ -216,17 +224,19 @@ def decide(
     meta = f"pct={price_pct:.2f} [{p_min:.2f}-{p_max:.2f}] local=[{l_min:.2f}-{l_max:.2f}] last={last:.2f}"
 
     # ── SELL: trailing from the LOCAL peak while in session HIGH zone ─────────
-    # Conditions (all must hold):
-    #   • above entry price — never sell at a loss
-    #   • in top 40% of SESSION range (price_pct ≥ 0.60) — genuinely elevated
-    #   • pulled back sell_trail_pct% from LOCAL peak — confirms local reversal
-    #   • EMA momentum fading — trend confirming reversal
+    # At session top (price_pct high), allow exit on a small local pullback even if
+    # EMA is still positive — otherwise pct≈1.00 blocks sells until momentum flips.
     sell_floor = max(sell_min_price, entry_price) if entry_price else sell_min_price
     if sell_capacity > 0 and last > sell_floor:
         trail_trigger = l_max * (1.0 - sell_trail_pct)
-        at_or_past_peak = last <= trail_trigger and price_pct >= 0.60
+        at_session_top = price_pct >= 0.92
+        # Near local peak: softer pullback threshold when already at session high.
+        soft_trigger = l_max * (1.0 - sell_trail_pct * 0.4) if at_session_top else trail_trigger
+        pullback = last <= trail_trigger or (at_session_top and last <= soft_trigger)
+        in_high_zone = price_pct >= 0.60
         ema_topping = momentum < momentum_threshold
-        if at_or_past_peak and ema_topping:
+        session_top_exit = at_session_top and pullback and in_high_zone
+        if in_high_zone and pullback and (ema_topping or session_top_exit):
             qty = min(sell_capacity, max_order_qty)
             ot, lim = _pick_order_type("sell")
             return Decision(

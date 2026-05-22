@@ -21,8 +21,12 @@ INFO_PATTERNS = (
     "consensus de marché sur",  # teaser before numbers — unless Mt in line
 )
 
-# Scenario families that use wheat/BDF rule packs.
+# Scenario family prefixes (codeScenario from Trading URL / intro scrape).
 _BDF_PREFIXES = ("SC_BDF", "SC_BPZ", "SC_BLE")
+_SUN_PREFIXES = ("SC_SUN", "ASMB_SUN")
+_BIO_PREFIXES = ("SC_BIO", "ASMB_EXP_BCT", "ASMB_BCT")
+_NFD_PREFIXES = ("SC_NFD", "ASMB_NFD")
+_FX_PREFIXES = ("SC_FX", "ASMB_FX", "SC_FOREX")
 
 
 @dataclass(frozen=True)
@@ -51,11 +55,26 @@ def is_informational_headline(headline: str) -> bool:
     return False
 
 
-def _scenario_uses_bdf_rules(code_scenario: str | None) -> bool:
+def scenario_family(code_scenario: str | None) -> str:
+    """bdf | sun | bio | nfd | fx | unknown — used for routing and tests."""
     if not code_scenario:
-        return True  # default wheat pack when unknown
+        return "bdf"
     up = code_scenario.upper()
-    return any(up.startswith(p) for p in _BDF_PREFIXES)
+    if any(up.startswith(p) for p in _BDF_PREFIXES):
+        return "bdf"
+    if any(up.startswith(p) for p in _SUN_PREFIXES):
+        return "sun"
+    if any(up.startswith(p) for p in _BIO_PREFIXES):
+        return "bio"
+    if any(up.startswith(p) for p in _NFD_PREFIXES):
+        return "nfd"
+    if any(up.startswith(p) for p in _FX_PREFIXES):
+        return "fx"
+    return "unknown"
+
+
+def _scenario_uses_bdf_rules(code_scenario: str | None) -> bool:
+    return scenario_family(code_scenario) == "bdf"
 
 
 def _parse_profit_meur(headline: str) -> float | None:
@@ -133,6 +152,8 @@ def match_bdf_rules(headline: str, hints: IntroHints) -> RuleResult | None:
 
     profit = _parse_profit_meur(line)
     consensus_profit = _parse_consensus_profit_meur(line)
+    if consensus_profit is None and profit is not None:
+        consensus_profit = hints.consensus_profit_meur
     if profit is not None and consensus_profit is not None and profit < consensus_profit * 0.95:
         return RuleResult(
             "sell",
@@ -177,6 +198,36 @@ def match_bdf_rules(headline: str, hints: IntroHints) -> RuleResult | None:
     return None
 
 
+def match_sun_rules(headline: str, hints: IntroHints) -> RuleResult | None:
+    """
+    SunCar / tender sims. Add rules when docs/samples/news-lines-sun*.txt exists.
+    See docs/samples/TODO-ASMB_SUN1.md.
+    """
+    _ = headline, hints
+    return None
+
+
+def match_bio_rules(headline: str, hints: IntroHints) -> RuleResult | None:
+    """
+    BioCellTech — compliance-first pack when samples exist.
+    See docs/samples/TODO-ASMB_EXP_BCT6.md.
+    """
+    _ = headline, hints
+    return None
+
+
+def match_nfd_rules(headline: str, hints: IntroHints) -> RuleResult | None:
+    """NutriFood AG / sustainability headlines — stub until samples."""
+    _ = headline, hints
+    return None
+
+
+def match_fx_rules(headline: str, hints: IntroHints) -> RuleResult | None:
+    """FX scenario headlines — stub until samples."""
+    _ = headline, hints
+    return None
+
+
 def match_news_rules(
     headline: str,
     *,
@@ -187,7 +238,15 @@ def match_news_rules(
     if is_informational_headline(headline):
         return RuleResult("hold", "informational headline", 1.0, "info_filter")
 
-    if _scenario_uses_bdf_rules(code_scenario):
+    family = scenario_family(code_scenario)
+    if family == "bdf":
         return match_bdf_rules(headline, hints)
-
+    if family == "sun":
+        return match_sun_rules(headline, hints)
+    if family == "bio":
+        return match_bio_rules(headline, hints)
+    if family == "nfd":
+        return match_nfd_rules(headline, hints)
+    if family == "fx":
+        return match_fx_rules(headline, hints)
     return None

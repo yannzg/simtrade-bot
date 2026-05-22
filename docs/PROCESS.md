@@ -2,7 +2,8 @@
 
 This document is the **source of truth** for how the bot works, what you do manually, and what we still need before news/LLM features are coded.
 
-**Quick start (commands only):** see [README.md](../README.md).
+**Quick start (commands only):** see [README.md](../README.md).  
+**Operator runbook (Terminal A / B):** [OPERATOR.md](OPERATOR.md).
 
 ---
 
@@ -34,8 +35,7 @@ sequenceDiagram
 | 6 | Bot | `python -m bot.run` (not npm — this is Python) |
 | 7 | You | When the sim ends, stop the bot (Ctrl+C), run the next sim manually |
 
-**Why not auto-click “Lancer la simulation” yet?**  
-Possible later, but manual launch is simpler and matches how you already work. The bot only needs the **Trading** tab.
+**Auto-start (optional):** set `"auto_start_simulation": true` in `config.json` to let `bot/nav.py` click **Lancer la simulation** when the active tab is still on presentation. Default remains manual launch ([OPERATOR.md](OPERATOR.md)).
 
 **One bot for all simulations:** same code; only session context changes (intro text, news, order types, ticker).
 
@@ -297,7 +297,7 @@ simtrade-bot/
     page.py              # Trading DOM read/write
     strategy.py          # technical strategy
     diagnose.py          # selector check
-    # nav.py             # (planned) presentation + start
+    nav.py               # optional auto_start_simulation → Lancer la simulation
     # news.py            # (planned) ticker
     # llm.py             # (planned) intro + news
   config.json            # local (gitignored)
@@ -309,7 +309,36 @@ simtrade-bot/
 
 ---
 
-## 9. Grading reminder (why the bot optimizes relative performance)
+## 9. Post-run audit (`artifacts/run-*.jsonl`)
+
+When `run_log_enabled` is true (default in `config.example.json`), each simulation writes an append-only JSONL file:
+
+`artifacts/run-{idSimulation}.jsonl`
+
+Events are emitted from `bot/run.py` via `RunLogger` (`bot/run_log.py`). After a run, summarize what happened:
+
+```bash
+python scripts/postmortem.py artifacts/run-10525.jsonl
+```
+
+The script prints:
+
+| Section | Source events |
+|---------|----------------|
+| Session + exit summary | `session`, `run_summary` |
+| News timeline | `news_new` |
+| Rule vs LLM | `news_decision` (`source`: `rule` / `llm` / `hold`) |
+| Orders | `order_intent`, `order_placed` |
+| Guards / skips | `rel_perf_guard`, `skip_buy` |
+| Relative performance curve | `snap` (sparkline + min/max/last) |
+
+Logged event kinds (non-exhaustive): `session`, `news_new`, `decide` (technical), `news_decision`, `rel_perf_guard`, `skip_buy`, `order_intent`, `order_placed`, `snap`, `stop_bot`, `run_summary`.
+
+`artifacts/` is gitignored; keep sample logs locally or copy a run file before switching sims.
+
+---
+
+## 10. Grading reminder (why the bot optimizes relative performance)
 
 From SimTrade intros:
 
@@ -321,6 +350,6 @@ The bot’s baseline tracking in `run.py` targets the 70% component; you still a
 
 ---
 
-## 10. Ethics & course rules
+## 11. Ethics & course rules
 
 Use automation only if allowed by your course and SimTrade’s code of conduct. This repo is for learning; insider-trading simulations (BioCellTech) are designed to teach **not** trading on blue (private) information before public disclosure.

@@ -4,8 +4,6 @@ import json
 import os
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 _ENV_LOADED = False
 
 
@@ -13,7 +11,12 @@ def ensure_env_loaded() -> None:
     global _ENV_LOADED
     if _ENV_LOADED:
         return
-    load_dotenv(Path.cwd() / ".env")
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        pass
+    else:
+        load_dotenv(Path.cwd() / ".env")
     _ENV_LOADED = True
 
 

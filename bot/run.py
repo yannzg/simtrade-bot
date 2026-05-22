@@ -12,14 +12,16 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright, asyn
 from .config import BotConfig, apply_scenario_overlay, load_config
 from .gcp_env import ensure_env_loaded
 from .news_strategy import decide_from_news_batch
-from .run_log import RunLogger, make_run_log_path
+from .run_log import RunLogger, make_run_log_path, news_source_from_reason
 from .page import (
     ensure_on_trading_page,
     get_trading_url,
+    is_trading_url,
     pick_best_trading_page,
     place_order,
     read_news_ticker,
     read_snapshot,
+    wait_for_trading_ready,
 )
 from .session import apply_rel_perf_guard, load_sim_brief, relative_performance_eur
 from .strategy import decide
@@ -60,6 +62,15 @@ async def main() -> None:
     NEWS_SELL_COOLDOWN_S: float = 45.0
     # Rolling price history accumulated across polls (index 0 = oldest, -1 = newest)
     price_history: list[float] = []
+    run_logger = RunLogger(None)
+    run_summary: dict[str, object] = {
+        "orders_placed": 0,
+        "news_headlines": 0,
+        "last_rel_perf_eur": None,
+        "peak_rel_perf_eur": None,
+        "min_rel_perf_eur": None,
+        "stop_reason": "exit",
+    }
 
     try:
         # Auto-accept blocking JS dialogs (alerts/confirm) that can appear on order submission.
@@ -90,28 +101,42 @@ async def main() -> None:
             await page.goto(cfg.url, wait_until="domcontentloaded")
             await page.wait_for_timeout(600)
 
-        # Ensure we land on the trading page, not the analysis page
+        # Optional: presentation → Lancer la simulation → Trading (default: manual launch).
+        if cfg.auto_start_simulation:
+            from .nav import start_simulation_from_presentation
+
+            await start_simulation_from_presentation(page)
+        # Ensure we land on the trading page, not the analysis page.
+        # News rules override technical below; rel_perf guards apply after merge.
         await ensure_on_trading_page(page)
         locked_trading_url = await get_trading_url(page)
         if locked_trading_url:
             print(f"[run] Locked trading URL: {locked_trading_url}")
 
-        # Dump form structure so we know exact field names and button values
-        from .page import _best_root
-        _root = await _best_root(page)
-        form_info = await _root.evaluate("""() => {
-            return Array.from(document.querySelectorAll('form')).map(f => ({
-                action: f.action,
-                fields: Array.from(f.elements).map(e => ({
-                    tag: e.tagName, name: e.name, type: e.type, value: e.value
-                }))
-            }));
-        }""")
-        for form in form_info:
-            for field in form.get("fields", []):
-                if (field.get("type") or "").lower() == "password":
-                    field["value"] = "***"
-        print(f"[form-diag] forms={json.dumps(form_info, ensure_ascii=False)}")
+        # Wait for sim timeline before intro tab / heavy scraping (avoids freezing Chrome).
+        await wait_for_trading_ready(
+            page,
+            timeout_s=cfg.sim_ready_wait_s,
+            poll_ms=1000,
+        )
+
+        if cfg.startup_form_diag:
+            from .page import _best_root
+
+            _root = await _best_root(page)
+            form_info = await _root.evaluate("""() => {
+                return Array.from(document.querySelectorAll('form')).map(f => ({
+                    action: f.action,
+                    fields: Array.from(f.elements).map(e => ({
+                        tag: e.tagName, name: e.name, type: e.type, value: e.value
+                    }))
+                }));
+            }""")
+            for form in form_info:
+                for field in form.get("fields", []):
+                    if (field.get("type") or "").lower() == "password":
+                        field["value"] = "***"
+            print(f"[form-diag] forms={json.dumps(form_info, ensure_ascii=False)}")
 
         sim_brief = await load_sim_brief(
             browser, page, read_intro=cfg.read_intro_at_start
@@ -122,6 +147,17 @@ async def main() -> None:
             if cfg.run_log_enabled
             else None
         )
+        run_summary["id_simulation"] = sim_brief.id_simulation
+        run_summary["code_scenario"] = sim_brief.code_scenario
+        run_summary["dry_run"] = cfg.dry_run
+        run_logger.event(
+            "session",
+            id_simulation=sim_brief.id_simulation,
+            code_scenario=sim_brief.code_scenario,
+            title=sim_brief.title,
+            dry_run=cfg.dry_run,
+        )
+
         rel_soft_cap = cfg.rel_perf_soft_cap_eur
         if sim_brief.expected_rel_max_eur is not None:
             rel_soft_cap = min(rel_soft_cap, sim_brief.expected_rel_max_eur * 0.85)
@@ -136,7 +172,7 @@ async def main() -> None:
                         "title": sim_brief.title,
                         "objective": sim_brief.objective_line,
                         "intro_hints": (
-                            sim_brief.intro_hints.summary_for_llm
+                            sim_brief.intro_hints.to_log_dict()
                             if sim_brief.intro_hints
                             else None
                         ),
@@ -214,6 +250,7 @@ async def main() -> None:
                                 )
                             )
                             run_logger.event("news_new", headline=line)
+                            run_summary["news_headlines"] = len(seen_news)
             except Exception as e:
                 print(json.dumps({"news_error": str(e)}, ensure_ascii=False))
 
@@ -224,6 +261,7 @@ async def main() -> None:
                 for ln in fresh_news_lines
             ):
                 print("[run] Simulation ended (market close headline) — stopping bot.")
+                run_summary["stop_reason"] = "market_close"
                 break
 
             # If key fields are missing we're probably on the wrong page — navigate back
@@ -238,22 +276,43 @@ async def main() -> None:
                 if consecutive_empty >= 3:
                     if "statutSimulation=FN" in page.url or "simulations_analyse.php" in page.url:
                         print("[run] Simulation finished (analysis page) — stopping bot.")
+                        run_summary["stop_reason"] = "analysis_page"
                         break
-                    print("[run] On wrong page (no trading data) — re-navigating to trading page")
-                    if locked_trading_url:
-                        try:
-                            await page.goto(locked_trading_url, wait_until="domcontentloaded")
-                            await page.wait_for_timeout(1200)
-                        except Exception:
-                            pass
-                    await ensure_on_trading_page(page)
-                    # If still wrong after navigation, re-lock to the best trading tab once.
-                    if cfg.use_existing_chrome:
-                        try:
-                            page = await pick_best_trading_page(browser, page)
-                        except Exception:
-                            pass
-                    consecutive_empty = 0
+                    if is_trading_url(page.url):
+                        if consecutive_empty == 3:
+                            print(
+                                "[run] Trading URL OK but no market data yet — "
+                                "not reloading (that freezes the sim). "
+                                "Start timeline in Chrome or wait for prices."
+                            )
+                        if cfg.reload_on_empty_snap and consecutive_empty >= 15:
+                            print("[run] Still empty after long wait — one reload attempt")
+                            if locked_trading_url:
+                                try:
+                                    await page.goto(
+                                        locked_trading_url, wait_until="domcontentloaded"
+                                    )
+                                    await page.wait_for_timeout(2000)
+                                except Exception:
+                                    pass
+                            consecutive_empty = 0
+                    else:
+                        print("[run] Not on Trading URL — navigating back")
+                        if locked_trading_url:
+                            try:
+                                await page.goto(
+                                    locked_trading_url, wait_until="domcontentloaded"
+                                )
+                                await page.wait_for_timeout(1200)
+                            except Exception:
+                                pass
+                        await ensure_on_trading_page(page)
+                        if cfg.use_existing_chrome:
+                            try:
+                                page = await pick_best_trading_page(browser, page)
+                            except Exception:
+                                pass
+                        consecutive_empty = 0
                 await page.wait_for_timeout(cfg.poll_interval_ms)
                 continue
             consecutive_empty = 0
@@ -310,14 +369,20 @@ async def main() -> None:
                     actual_val = float(snap.cash_eur) + int(snap.titles_qty) * float(px)
                     base_val = float(baseline_cash) + int(baseline_pos) * float(px)
                     rel = actual_val - base_val
-                    print(json.dumps({"rel_perf_eur": round(rel, 2), "px": px}, ensure_ascii=False))
+                    rel_r = round(rel, 2)
+                    print(json.dumps({"rel_perf_eur": rel_r, "px": px}, ensure_ascii=False))
                     run_logger.event(
                         "snap",
-                        rel_perf_eur=round(rel, 2),
+                        rel_perf_eur=rel_r,
                         px=px,
                         cash=snap.cash_eur,
                         pos=snap.titles_qty,
                     )
+                    run_summary["last_rel_perf_eur"] = rel_r
+                    peak = run_summary.get("peak_rel_perf_eur")
+                    trough = run_summary.get("min_rel_perf_eur")
+                    run_summary["peak_rel_perf_eur"] = rel_r if peak is None else max(float(peak), rel_r)
+                    run_summary["min_rel_perf_eur"] = rel_r if trough is None else min(float(trough), rel_r)
                     if (
                         cfg.rel_perf_stop_bot_eur is not None
                         and rel <= cfg.rel_perf_stop_bot_eur
@@ -333,6 +398,7 @@ async def main() -> None:
                             )
                         )
                         run_logger.event("stop_bot", rel_perf_eur=round(rel, 2))
+                        run_summary["stop_reason"] = "rel_perf_floor"
                         break
             except Exception:
                 pass
@@ -419,7 +485,7 @@ async def main() -> None:
                 else snap
             )
 
-            d = decide(
+            tech_d = decide(
                 snap_for_decide,
                 fast_ema_alpha=cfg.fast_ema_alpha,
                 slow_ema_alpha=cfg.slow_ema_alpha,
@@ -440,8 +506,16 @@ async def main() -> None:
                 sell_trail_pct=cfg.sell_trail_pct,
                 buy_recovery_pct=cfg.buy_recovery_pct,
             )
+            run_logger.event(
+                "decide",
+                source="technical",
+                side=tech_d.side,
+                qty=tech_d.qty,
+                reason=tech_d.reason,
+            )
+            d = tech_d
 
-            # News rules override technical hold — LLM interprets any language / scenario.
+            # Priority: news rules / LLM override technical (range/EMA) on fresh headlines.
             persist_needed = cfg.signal_persistence
             if cfg.news_trading_enabled and fresh_news_lines:
                 actionable = [ln for ln in fresh_news_lines if ln not in traded_news]
@@ -476,6 +550,7 @@ async def main() -> None:
                         side=nd.side,
                         qty=nd.qty,
                         reason=nd.reason,
+                        source=news_source_from_reason(nd.reason),
                     )
                     if nd.side in ("buy", "sell") and nd.qty > 0:
                         d = nd
@@ -504,12 +579,23 @@ async def main() -> None:
                 pass
 
             if cfg.rel_perf_focus:
-                d = apply_rel_perf_guard(
+                guarded = apply_rel_perf_guard(
                     d,
                     rel_perf_eur=rel_eur,
                     soft_cap_eur=rel_soft_cap,
                     floor_eur=cfg.rel_perf_floor_eur,
                 )
+                if guarded.side != d.side or guarded.reason != d.reason:
+                    run_logger.event(
+                        "rel_perf_guard",
+                        before_side=d.side,
+                        before_qty=d.qty,
+                        after_side=guarded.side,
+                        after_qty=guarded.qty,
+                        rel_perf_eur=rel_eur,
+                        reason=guarded.reason,
+                    )
+                d = guarded
 
             print(f"[decide] {d.side} qty={d.qty} reason={d.reason}")
 
@@ -557,18 +643,20 @@ async def main() -> None:
                 and snap.titles_qty is not None
                 and int(snap.titles_qty) - int(baseline_pos) >= cfg.max_shares_above_baseline
             ):
+                skip_reason = (
+                    f"already +{int(snap.titles_qty) - int(baseline_pos)} shares vs baseline "
+                    f"(cap {cfg.max_shares_above_baseline})"
+                )
                 print(
                     json.dumps(
-                        {
-                            "skip_buy": True,
-                            "reason": f"already +{int(snap.titles_qty) - int(baseline_pos)} shares vs baseline (cap {cfg.max_shares_above_baseline})",
-                        },
+                        {"skip_buy": True, "reason": skip_reason},
                         ensure_ascii=False,
                     )
                 )
+                run_logger.event("skip_buy", reason=skip_reason, rel_perf_eur=rel_eur)
                 should_act = False
 
-            if should_act and d.reason.startswith("news"):
+            if should_act:
                 run_logger.event(
                     "order_intent",
                     side=d.side,
@@ -616,6 +704,7 @@ async def main() -> None:
                 else:
                     if ok:
                         run_logger.event("order_placed", side=d.side, qty=d.qty, reason=d.reason)
+                        run_summary["orders_placed"] = int(run_summary["orders_placed"]) + 1
                     else:
                         print(json.dumps({"order_failed": True, "reason": d.reason}, ensure_ascii=False))
                     if "news(" in d.reason or d.reason.startswith("news"):
@@ -629,6 +718,7 @@ async def main() -> None:
             jitter = random.uniform(0.7, 1.3)
             await page.wait_for_timeout(int(cfg.poll_interval_ms * jitter))
     finally:
+        run_logger.event("run_summary", **run_summary)
         if not cfg.use_existing_chrome:
             await context.close()
             await browser.close()

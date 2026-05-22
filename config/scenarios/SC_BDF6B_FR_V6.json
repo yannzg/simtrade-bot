@@ -1,10 +1,21 @@
 {
+  "poll_interval_ms": 300,
   "max_order_qty": 500,
   "news_max_order_qty": 400,
   "position_band_qty": 400,
   "max_shares_above_baseline": 200,
+  "min_trade_interval_s": 4.0,
+  "signal_persistence": 1,
+  "news_signal_persistence": 1,
   "news_rules_enabled": true,
   "llm_fallback_enabled": true,
   "llm_news_timeout_s": 8.0,
-  "poll_interval_ms": 300
+  "protective_orders_enabled": false,
+  "momentum_threshold": 0.015,
+  "sell_trail_pct": 0.012,
+  "buy_recovery_pct": 0.008,
+  "spread_threshold": 0.12,
+  "min_prices": 8,
+  "rel_perf_soft_cap_eur": 8500,
+  "rel_perf_floor_eur": -1500
 }

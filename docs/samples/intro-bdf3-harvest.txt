@@ -1,0 +1,9 @@
+# Le temps des moissons (extrait)
+
+nières années) et pour le prix du blé (300 euros la tonne, ce qui correspond à une prévision à long terme).
+
+Le tableau et le graphique ci-dessous présentent les résultats d'estimation du modèle WC.
+
+| Quantité de blé    | 7,0 Mt | 7,2 Mt | 7,4 Mt | 7,6 Mt | 7,8 Mt | 8,0 Mt | 8,2 Mt | 8,4 Mt | 8,6 Mt | 8,8 Mt | 9,0 Mt |
+| ------------------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ | ------ |
+| Cours l'action BDF | 128 €  | 132 €  | 136 €  | 140 €  | 144 €  | 148 €  | 152 €  | 156 €  | 160 €  | 164 €  | 168 €  |

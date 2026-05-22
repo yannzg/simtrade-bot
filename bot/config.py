@@ -122,6 +122,16 @@ class BotConfig(BaseModel):
     # Write artifacts/run-{idSimulation}.jsonl when id is known.
     run_log_enabled: bool = True
 
+    # Optional: click "Lancer la simulation" when bot starts on presentation page.
+    auto_start_simulation: bool = False
+
+    # Short wait for timeline to populate hidden form fields (0 = skip). Keep low to avoid UI jank.
+    sim_ready_wait_s: float = 12.0
+    # Reloading Trading when snapshots are empty breaks SimTrade's timeline — keep false.
+    reload_on_empty_snap: bool = False
+    # Huge form JSON dump at startup — off by default (was freezing Chrome via CDP).
+    startup_form_diag: bool = False
+
 
 def load_config(config_path: str | Path) -> BotConfig:
     p = Path(config_path)

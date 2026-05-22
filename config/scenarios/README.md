@@ -24,7 +24,7 @@ Values below are **overlay-only** (merged on top of your `config.json`). Empty c
 | `SC_BDF5A_FR_V6` | Cours de blé (efficient) | 600 | 250 | 300 | 250 | 6.0 | Slower loop; `signal_persistence: 2` — prices often already reflect news |
 | `SC_BDF5B_FR_V6` | Cours de blé (inefficient) | 250 | 500 | 500 | 350 | 3.0 | Fast ticker reaction |
 | `ASMB_BDF6_FR_V6` | Cours de blé (assessment) | 300 | 400 | 500 | 200 | 4.0 | Tighter baseline cap |
-| `SC_BDF6B_FR_V6` | (test / dev wheat) | 300 | 400 | 500 | 200 | — | Same tuning as assessment; used in `tests/test_news_rules.py` |
+| `SC_BDF6B_FR_V6` | (test / dev wheat ~120€) | 300 | 400 | 500 | 200 | 4.0 | BDF rules + `momentum_threshold` 0.015, `sell_trail_pct` 0.012, `position_band_qty` 400 |
 | `SC_BDF1_FR_V6` | AG Blé de France | 400 | 350 | 400 | 300 | 5.0 | PER / earnings headlines |
 | `SC_BDF2_FR_V6` | Le prix du blé | 350 | 400 | 450 | 300 | 4.0 | Wheat price → BDF table |
 | `SC_BDF3_FR_V6` | Le temps des moissons | 300 | 450 | 500 | 350 | 3.0 | Harvest Mt headlines — act fast |
