@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import statistics
 from dataclasses import dataclass
 
 from .page import MarketSnapshot
@@ -13,6 +14,32 @@ class Decision:
     trigger_price: float | None = None  # "Seuil" for ASD/APD (stop)
     limit_price: float | None = None
     reason: str = ""
+
+
+def spike_guard_blocks_buy(
+    *,
+    best_ask: float | None,
+    last: float,
+    order_type: str,
+    limit_price: float | None,
+    spike_pct: float = 0.015,
+) -> bool:
+    """
+    Block market-style buys when the ask has dislocated above last.
+
+    LIM at last (wide-spread strategy) is allowed: limit sits below the ask spike.
+    """
+    if not best_ask or last <= 0 or best_ask <= last * (1.0 + spike_pct):
+        return False
+    ot = order_type.upper()
+    if ot in ("MAR", "ML"):
+        return True
+    if ot == "LIM" and limit_price is not None:
+        # Passive limit at/below last — not chasing the inflated ask.
+        if limit_price <= last * 1.002:
+            return False
+        return limit_price >= best_ask
+    return False
 
 
 def decide(
@@ -51,6 +78,16 @@ def decide(
     if len(prices) < min_prices:
         return Decision("hold", reason=f"need {min_prices} prices, have {len(prices)}")
 
+    # Filter spike outliers for EMA only — extreme session prices are valid range anchors.
+    # A single ask-price fill at 138€ while last=133€ should not skew the EMA,
+    # but IS a real historical high and should stay in the range array.
+    prices_ema = prices
+    if len(prices) >= 4:
+        med = statistics.median(prices)
+        clean = [p for p in prices if abs(p - med) / med <= 0.03]
+        if len(clean) >= min_prices:
+            prices_ema = clean
+
     # ── Reference price ───────────────────────────────────────────────────────
     best_bid = snap.best_bid
     best_ask = snap.best_ask
@@ -67,13 +104,61 @@ def decide(
         allowed = ["MAR"]
 
     def _pick_order_type(side: str) -> tuple[str, float | None]:
+        """
+        Choose order type based on spread width, session position, and side.
+
+        BUY:
+          wide spread  → LIM at last: avoid paying the full ask premium; fill at last trade.
+          narrow spread → ML: fill immediately at best ask with no book sweep.
+          no data       → LIM at last (conservative fallback).
+
+        SELL:
+          deep in session high zone (price_pct ≥ 0.75)
+              → ML regardless of spread: grab best bid now before reversal.
+          wide spread  → LIM at best_bid: sell at the current best bid, avoid sweep below.
+          narrow spread → ML: clean exit at best bid, no sweep.
+          no data       → ML (fast exit is preferable for sells).
+        """
         side_u = side.lower()
-        if rel_spread is not None and rel_spread > spread_threshold and "LIM" in allowed:
-            if side_u == "buy" and best_ask:
-                return "LIM", float(best_ask)
-            if side_u == "sell" and best_bid:
+
+        if side_u == "buy":
+            if rel_spread is not None:
+                if rel_spread > spread_threshold:
+                    # Wide spread: fill at the last transaction price rather than the ask.
+                    if "LIM" in allowed:
+                        return "LIM", float(last)
+                else:
+                    # Narrow spread: ML takes the best ask immediately without sweeping.
+                    if "ML" in allowed:
+                        return "ML", None
+            # No spread data — conservative fallback.
+            if "LIM" in allowed:
+                return "LIM", float(last)
+            if "ML" in allowed:
+                return "ML", None
+            return "MAR", None
+
+        if side_u == "sell":
+            if rel_spread is not None:
+                if rel_spread > spread_threshold:
+                    # Near session peak: don't risk an unfilled limit while price reverses.
+                    if price_pct >= 0.75 and "ML" in allowed:
+                        return "ML", None
+                    # Moderate session position: limit at bid guarantees the best bid price.
+                    if "LIM" in allowed and best_bid:
+                        return "LIM", float(best_bid)
+                else:
+                    # Narrow spread: ML fills cleanly at current best bid.
+                    if "ML" in allowed:
+                        return "ML", None
+            # No spread data — ML for fast exit.
+            if "ML" in allowed:
+                return "ML", None
+            if "MAR" in allowed:
+                return "MAR", None
+            if "LIM" in allowed and best_bid:
                 return "LIM", float(best_bid)
-            return "LIM", float(last)
+
         if "ML" in allowed:
             return "ML", None
         if "MAR" in allowed:
@@ -87,8 +172,8 @@ def decide(
             e = alpha * p + (1 - alpha) * e
         return e
 
-    fast_ema = _ema(prices, fast_ema_alpha)
-    slow_ema = _ema(prices, slow_ema_alpha)
+    fast_ema = _ema(prices_ema, fast_ema_alpha)
+    slow_ema = _ema(prices_ema, slow_ema_alpha)
     momentum = (fast_ema - slow_ema) / slow_ema if slow_ema > 0 else 0.0
 
     # ── Capacity ──────────────────────────────────────────────────────────────
@@ -111,42 +196,35 @@ def decide(
         if pos > overlay_max:
             buy_capacity = 0
 
-    # ── Rolling window: detect local highs and lows ───────────────────────────
-    # Short window (10 prices) catches quick oscillations like 9.54→10.3.
-    # Long window (20 prices) catches bigger swings like 8.5→11.
-    # We use whichever gives a clearer signal (larger range).
-    short_w = prices[:min(len(prices), 10)]
-    long_w  = prices[:min(len(prices), 20)]
+    # ── Rolling windows ───────────────────────────────────────────────────────
+    # Session window: full rolling history (up to 300 prices / 90 s injected by run.py).
+    # "Where are we in today's price journey?" — prevents treating a mid-session
+    # dip as a trough when the stock has actually been falling all session.
+    # Local window: 20 most recent prices — fine-grained peak/trough for trigger mechanics.
+    session_w = prices                        # index 0 = most recent
+    local_w   = prices[:min(len(prices), 20)]
 
-    s_min, s_max = min(short_w), max(short_w)
-    l_min, l_max = min(long_w),  max(long_w)
-
-    # Pick the window with the larger range (more information)
-    if (s_max - s_min) >= (l_max - l_min):
-        p_min, p_max = s_min, s_max
-        win = "short"
-    else:
-        p_min, p_max = l_min, l_max
-        win = "long"
+    p_min, p_max = min(session_w), max(session_w)  # session range
+    l_min, l_max = min(local_w),   max(local_w)    # local peak / trough
 
     p_range = p_max - p_min
 
     if p_range < 0.05:
         return Decision("hold", reason=f"range too tight ({p_range:.2f}), waiting for move")
 
-    price_pct = (last - p_min) / p_range  # 0=at min, 1=at max
-    meta = f"pct={price_pct:.2f} [{p_min:.2f}-{p_max:.2f}] win={win} last={last:.2f}"
+    price_pct = (last - p_min) / p_range  # 0 = at session low, 1 = at session high
+    meta = f"pct={price_pct:.2f} [{p_min:.2f}-{p_max:.2f}] local=[{l_min:.2f}-{l_max:.2f}] last={last:.2f}"
 
-    # ── SELL: trailing from the recent peak ───────────────────────────────────
+    # ── SELL: trailing from the LOCAL peak while in session HIGH zone ─────────
     # Conditions (all must hold):
     #   • above entry price — never sell at a loss
-    #   • price in top portion of recent range (price_pct ≥ 0.45)
-    #   • pulled back sell_trail_pct% from peak — confirms peak is in
-    #   • EMA momentum fading (fast_ema losing its lead) — trend confirming reversal
+    #   • in top 40% of SESSION range (price_pct ≥ 0.60) — genuinely elevated
+    #   • pulled back sell_trail_pct% from LOCAL peak — confirms local reversal
+    #   • EMA momentum fading — trend confirming reversal
     sell_floor = max(sell_min_price, entry_price) if entry_price else sell_min_price
     if sell_capacity > 0 and last > sell_floor:
-        trail_trigger = p_max * (1.0 - sell_trail_pct)
-        at_or_past_peak = last <= trail_trigger and price_pct >= 0.40
+        trail_trigger = l_max * (1.0 - sell_trail_pct)
+        at_or_past_peak = last <= trail_trigger and price_pct >= 0.60
         ema_topping = momentum < momentum_threshold
         if at_or_past_peak and ema_topping:
             qty = min(sell_capacity, max_order_qty)
@@ -158,19 +236,21 @@ def decide(
                 limit_price=lim,
                 reason=f"SELL-TRAIL peak={p_max:.2f} trig={trail_trigger:.2f} mom={momentum:.4f} {meta}")
 
-    # ── BUY: confirmed bounce from the recent trough ──────────────────────────
-    # Conditions (all must hold):
-    #   • price near actual bottom of recent range (price_pct ≤ 0.25) — tight zone
-    #   • price bounced buy_recovery_pct% above trough — confirms floor is in
-    #   • EMA momentum turning up (fast_ema gaining vs slow) — trend confirming reversal
-    #   • hard guard: never buy above buy_max_price
+    # ── BUY: confirmed bounce from LOCAL trough while in session LOW zone ─────
     if buy_capacity > 0 and last < buy_max_price:
-        recovery_trigger = p_min * (1.0 + buy_recovery_pct)
-        at_trough = last >= recovery_trigger and price_pct <= 0.30
-        ema_bottoming = momentum > -momentum_threshold
+        recovery_trigger = l_min * (1.0 + buy_recovery_pct)
+        at_trough = last >= recovery_trigger and price_pct <= 0.25
+        ema_bottoming = momentum > 0  # require confirmed EMA crossover, not just "not falling"
         if at_trough and ema_bottoming:
             qty = min(buy_capacity, max_order_qty)
             ot, lim = _pick_order_type("buy")
+            if spike_guard_blocks_buy(
+                best_ask=best_ask, last=last, order_type=ot, limit_price=lim
+            ):
+                return Decision(
+                    "hold",
+                    reason=f"spike-guard: ask={best_ask:.2f} >> last={last:.2f} type={ot}",
+                )
             return Decision(
                 "buy",
                 qty=qty,

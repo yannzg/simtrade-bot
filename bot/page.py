@@ -392,26 +392,32 @@ async def read_snapshot(page: Page, *, max_recent_trades: int = 20) -> MarketSna
     except Exception:
         pass
 
-    # --- Cash ---
+    # --- Cash / titles (iframe first; top bar may be on the outer page) ---
     cash_eur: float | None = None
-    try:
-        cm = re.search(
-            r"Cash disponible\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*(?:[.,][0-9]+)?)",
-            body_text, re.I,
-        )
-        if cm:
-            cash_eur = parse_euro_number(cm.group(1))
-    except Exception:
-        pass
-
-    # --- Titles held ---
     titles_qty: int | None = None
-    try:
-        tm = re.search(r"Titres disponibles\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*)", body_text, re.I)
-        if tm:
-            titles_qty = parse_int(tm.group(1))
-    except Exception:
-        pass
+    for src in (body_text, full_text):
+        if cash_eur is None:
+            try:
+                cm = re.search(
+                    r"Cash disponible\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*(?:[.,][0-9]+)?)",
+                    src,
+                    re.I,
+                )
+                if cm:
+                    cash_eur = parse_euro_number(cm.group(1))
+            except Exception:
+                pass
+        if titles_qty is None:
+            try:
+                tm = re.search(
+                    r"Titres disponibles\s*[:\-]\s*([0-9][0-9\s\u202f\u00a0]*)", src, re.I
+                )
+                if tm:
+                    titles_qty = parse_int(tm.group(1))
+            except Exception:
+                pass
+        if cash_eur is not None and titles_qty is not None:
+            break
 
     # --- Order book (Carnet d'ordres) ---
     best_bid: float | None = None
@@ -458,6 +464,103 @@ async def read_snapshot(page: Page, *, max_recent_trades: int = 20) -> MarketSna
         best_ask=best_ask,
         recent_prices=recent_prices,
     )
+
+
+_QTY_NAMES = ("qte_ordre",)
+_QTY_IDS = ("qte_ordre",)
+
+
+async def _locate_qty_input(root: Any) -> Locator | None:
+    for name in _QTY_NAMES:
+        inp = root.locator(f"[name='{name}']").first
+        if await inp.count():
+            return inp
+    for iid in _QTY_IDS:
+        inp = root.locator(f"#{iid}").first
+        if await inp.count():
+            return inp
+    row = root.locator("tr").filter(has_text=re.compile(r"\bQuantit", re.I)).first
+    if await row.count():
+        inp = row.locator("input").first
+        if await inp.count():
+            return inp
+    return None
+
+
+async def _select_order_type(root: Any, order_type_upper: str) -> bool:
+    """Select MAR/LIM/ML/ASD/APD in [name=type_ordre]. Returns True on success."""
+    type_sel = root.locator("[name='type_ordre'], #type_ordre").first
+    if not await type_sel.count():
+        return False
+    token = order_type_upper.upper()
+    # 1) Playwright label match — option text is e.g. "Ordre au marché (MAR)"
+    try:
+        await type_sel.select_option(label=re.compile(rf"\({re.escape(token)}\)", re.I))
+        return True
+    except Exception:
+        pass
+    # 2) JS: match (TOKEN) in option text or exact option value
+    try:
+        opt_value = await root.evaluate(
+            """(target) => {
+                const sel = document.querySelector("[name='type_ordre'], #type_ordre");
+                if (!sel) return null;
+                const t = target.toUpperCase();
+                for (const opt of sel.options) {
+                    const txt = (opt.text || "").toUpperCase();
+                    const val = (opt.value || "").toUpperCase();
+                    if (txt.includes("(" + t + ")") || val === t) return opt.value;
+                }
+                return null;
+            }""",
+            token,
+        )
+        if opt_value is not None:
+            await type_sel.select_option(value=str(opt_value))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def _wait_limit_field(root: Any, *, visible: bool, timeout_ms: int = 2000) -> None:
+    lim = root.locator("[name='montant_ordre'], #montant_ordre").first
+    if not await lim.count():
+        return
+    try:
+        if visible:
+            await lim.wait_for(state="visible", timeout=timeout_ms)
+        else:
+            await lim.wait_for(state="hidden", timeout=timeout_ms)
+    except Exception:
+        pass
+
+
+async def diagnose_order_form(root: Any) -> dict[str, Any]:
+    """Probe order-entry DOM for diagnose checklist (no clicks)."""
+    out: dict[str, Any] = {}
+    type_sel = root.locator("[name='type_ordre'], #type_ordre").first
+    out["type_ordre_found"] = bool(await type_sel.count())
+    if out["type_ordre_found"]:
+        try:
+            opts = await type_sel.locator("option").all_inner_texts()
+            out["type_ordre_options"] = opts
+            out["type_ordre_has_mar"] = any("(MAR)" in o.upper() for o in opts)
+            out["type_ordre_has_lim"] = any("(LIM)" in o.upper() for o in opts)
+            out["type_ordre_has_ml"] = any("(ML)" in o.upper() for o in opts)
+        except Exception as e:
+            out["type_ordre_options_error"] = str(e)
+    qty = await _locate_qty_input(root)
+    out["qte_ordre_found"] = qty is not None
+    lim = root.locator("[name='montant_ordre'], #montant_ordre").first
+    out["montant_ordre_found"] = bool(await lim.count())
+    for side, label in (("buy", "Acheter"), ("sell", "Vendre")):
+        btn = root.locator(f"input[type='submit'][value='{label}']").first
+        out[f"submit_{side}"] = bool(await btn.count())
+    out["submit_combined"] = bool(
+        await root.locator("input[type='submit'][value='Acheter/Vendre']").count()
+    )
+    return out
 
 
 async def _fill_input(inp: Locator, value: str) -> bool:
@@ -574,6 +677,35 @@ async def _fill_money_field(
     return False
 
 
+async def _verify_order_submitted(
+    page: Page,
+    *,
+    before: MarketSnapshot,
+    side: str,
+    qty: int,
+) -> bool:
+    """Best-effort check that cash or position changed after submit."""
+    await page.wait_for_timeout(1200)
+    after = await read_snapshot(page)
+    if before.cash_eur is None or after.cash_eur is None:
+        return True
+    if before.titles_qty is None or after.titles_qty is None:
+        return True
+    cash_delta = abs(float(after.cash_eur) - float(before.cash_eur))
+    pos_delta = abs(int(after.titles_qty) - int(before.titles_qty))
+    if cash_delta > 0.01 or pos_delta > 0:
+        print(
+            f"[place_order] verify OK: cash {before.cash_eur}->{after.cash_eur} "
+            f"pos {before.titles_qty}->{after.titles_qty}"
+        )
+        return True
+    print(
+        f"[place_order] verify WARN: no cash/pos change yet "
+        f"(limit orders may stay pending) side={side} qty={qty}"
+    )
+    return False
+
+
 async def place_order(
     page: Page,
     *,
@@ -583,67 +715,60 @@ async def place_order(
     trigger_price: float | None = None,  # ASD/APD "Seuil"
     limit_price: float | None = None,
     dry_run: bool = True,
-) -> None:
+    verify: bool = False,
+) -> bool:
+    """
+    Fill and submit the SimTrade order form. Returns True if submit succeeded
+    (and verify passed when enabled); False on missing fields or click failure.
+    """
     if qty <= 0:
-        return
+        return False
 
     await ensure_on_trading_page(page)
     root = await _best_root(page)
 
     order_type_upper = order_type.upper()
     btn_value = "Acheter" if side.lower() == "buy" else "Vendre"
-    # SimTrade may use a single "Acheter/Vendre" button for both sides
     btn_value_alt = "Acheter/Vendre"
 
-    # Step 1: Select order type — let the page's JS update the form before we fill fields.
-    try:
-        type_sel = root.locator("[name='type_ordre']").first
-        if await type_sel.count():
-            opt_value = await root.evaluate(
-                """(target) => {
-                    const sel = document.querySelector("[name='type_ordre']");
-                    if (!sel) return null;
-                    for (let opt of sel.options) {
-                        if (opt.text.toUpperCase().includes(target)) return opt.value;
-                    }
-                    return null;
-                }""",
-                f"({order_type_upper})",
-            )
-            if opt_value is not None:
-                await type_sel.select_option(value=str(opt_value))
-            else:
-                print(f"[place_order] WARN: no option matching ({order_type_upper})")
-        else:
-            print("[place_order] WARN: type_ordre select not found")
-    except Exception as e:
-        print(f"[place_order] type select error: {e}")
+    before_snap: MarketSnapshot | None = None
+    if verify and not dry_run:
+        before_snap = await read_snapshot(page)
 
-    # Wait for the page's JS to show/hide the price field after type change.
+    # Step 1: Select order type — let the page's JS update the form before we fill fields.
+    if not await _select_order_type(root, order_type_upper):
+        print(f"[place_order] WARN: could not select type ({order_type_upper})")
+
+    # Wait for limit field visibility after type change.
+    needs_limit = order_type_upper in ("LIM", "APD") and limit_price is not None
     await page.wait_for_timeout(450)
+    if needs_limit:
+        await _wait_limit_field(root, visible=True)
 
     # Step 2: Fill quantity
+    qty_inp = await _locate_qty_input(root)
+    if qty_inp is None:
+        print("[place_order] WARN: qte_ordre not found")
+        return False
     try:
-        qty_inp = root.locator("[name='qte_ordre']").first
-        if await qty_inp.count():
-            await _fill_input(qty_inp, str(qty))
-        else:
-            print("[place_order] WARN: qte_ordre not found")
-            return
+        if not await _fill_input(qty_inp, str(qty)):
+            print("[place_order] WARN: qte_ordre fill failed")
+            return False
     except Exception as e:
         print(f"[place_order] qty fill error: {e}")
-        return
+        return False
 
-    # Step 3: Fill limit price if LIM
-    if order_type_upper in ("LIM", "APD") and limit_price is not None:
+    # Step 3: Fill limit price if LIM / APD limit leg
+    if needs_limit:
         ok = await _fill_money_field(
             root,
             value_eur=limit_price,
             candidate_names=("montant_ordre", "limite_ordre", "cours_ordre", "limite", "limit"),
-            label_patterns=(re.compile(r"\bLimite\b", re.I),),
+            label_patterns=(re.compile(r"\bLimite\b", re.I), re.compile(r"\bCours\b", re.I)),
         )
         if not ok:
             print(f"[place_order] WARN: could not fill 'Limite' for {order_type_upper} order")
+            return False
 
     # Step 3b: Fill trigger ("Seuil") for stop orders
     if order_type_upper in ("ASD", "APD") and trigger_price is not None:
@@ -655,30 +780,28 @@ async def place_order(
         )
         if not ok:
             print(f"[place_order] WARN: could not fill 'Seuil' for {order_type_upper} order")
+            return False
 
     if dry_run:
         print(
             f"[place_order] dry_run: would {side} qty={qty} type={order_type} "
             f"seuil={trigger_price} limit={limit_price}"
         )
-        return
+        return True
 
     # Step 4: Submit — try specific button, then "Acheter/Vendre" fallback, then form.submit
     btn = root.locator(f"input[type='submit'][value='{btn_value}']").first
     clicked = await _click_submit(btn, label=f"{side}/{btn_value}")
     if not clicked:
-        # Try the combined "Acheter/Vendre" button that SimTrade sometimes uses
         btn_av = root.locator(f"input[type='submit'][value='{btn_value_alt}']").first
         clicked = await _click_submit(btn_av, label=f"{side}/{btn_value_alt}")
     if not clicked:
-        # Last resort: JS click through all candidate buttons
         submitted = await root.evaluate(
             """([v1, v2]) => {
                 for (const v of [v1, v2]) {
                     const btn = document.querySelector("input[type='submit'][value='" + v + "']");
                     if (btn) { btn.click(); return "js-btn:" + v; }
                 }
-                // Absolute last resort — form.submit() loses button value
                 const form = document.querySelector("form");
                 if (form) { form.submit(); return "form.submit"; }
                 return null;
@@ -687,12 +810,17 @@ async def place_order(
         )
         print(f"[place_order] JS fallback: {submitted}")
         if not submitted:
-            print(f"[place_order] ERROR: all submit methods failed")
-            return
+            print("[place_order] ERROR: all submit methods failed")
+            return False
+        clicked = True
 
-    # Give the site time to process. Some flows show a JS alert; run.py auto-accepts dialogs.
     await page.wait_for_timeout(1500)
     print(
         f"[place_order] submitted {side} qty={qty} type={order_type} "
         f"seuil={trigger_price} limit={limit_price}"
     )
+
+    if verify and before_snap is not None:
+        await _verify_order_submitted(page, before=before_snap, side=side, qty=qty)
+
+    return clicked

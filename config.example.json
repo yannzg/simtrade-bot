@@ -31,8 +31,21 @@
   "buy_max_price": 9999.0,
   "sell_min_price": 0.0,
   "pre_order_delay_ms": 200,
+  "order_verify_enabled": true,
   "read_intro_at_start": true,
   "rel_perf_focus": true,
   "rel_perf_soft_cap_eur": 8500,
-  "rel_perf_floor_eur": -1500
+  "rel_perf_floor_eur": -1500,
+  "gcp_project_id": null,
+  "gcp_region": "us-central1",
+  "gcp_credentials_path": null,
+  "llm_news_model": "gemini-2.5-flash",
+  "llm_news_timeout_s": 8.0,
+  "llm_min_confidence": 0.55,
+  "news_rules_enabled": true,
+  "llm_fallback_enabled": true,
+  "news_max_order_qty": 400,
+  "rel_perf_stop_bot_eur": -8000,
+  "run_log_enabled": true
 }
+

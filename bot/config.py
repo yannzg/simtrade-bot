@@ -87,6 +87,9 @@ class BotConfig(BaseModel):
     # Delay before clicking Acheter/Vendre (0 = fastest)
     pre_order_delay_ms: int = 200
 
+    # After a real submit, re-read cash/position to detect silent failures.
+    order_verify_enabled: bool = True
+
     # Read Présentation page once at start (side tab) for expected rel. perf range + objective.
     read_intro_at_start: bool = True
 
@@ -101,12 +104,44 @@ class BotConfig(BaseModel):
     sell_trail_pct: float = 0.015
     buy_recovery_pct: float = 0.010
 
-    # LLM-powered news interpretation (uses ANTHROPIC_API_KEY env var if not set here)
-    anthropic_api_key: str | None = None
-    llm_news_model: str = "claude-haiku-4-5-20251001"
+    # LLM news via GCP Vertex AI (Gemini). Project/creds from .env: GCP_PROJECT_ID, GCP_CREDENTIALS_JSON.
+    gcp_project_id: str | None = None
+    gcp_region: str = "us-central1"
+    gcp_credentials_path: str | None = None
+    llm_news_model: str = "gemini-2.5-flash"
+    llm_news_timeout_s: float = 8.0
+    llm_min_confidence: float = 0.55
+    news_rules_enabled: bool = True
+    llm_fallback_enabled: bool = True
+    # Cap size for news-driven orders (often smaller than technical max_order_qty).
+    news_max_order_qty: int | None = None
+
+    # Stop the bot if relative performance falls below this (damage control).
+    rel_perf_stop_bot_eur: float | None = -8000.0
+
+    # Write artifacts/run-{idSimulation}.jsonl when id is known.
+    run_log_enabled: bool = True
 
 
 def load_config(config_path: str | Path) -> BotConfig:
     p = Path(config_path)
     raw: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
     return BotConfig(**raw)
+
+
+def apply_scenario_overlay(cfg: BotConfig, code_scenario: str | None) -> BotConfig:
+    """Merge config/scenarios/{code}.json over base config when present."""
+    if not code_scenario:
+        return cfg
+    overlay_path = Path("config") / "scenarios" / f"{code_scenario}.json"
+    if not overlay_path.is_file():
+        return cfg
+    overlay: dict[str, Any] = json.loads(overlay_path.read_text(encoding="utf-8"))
+    merged = {**cfg.model_dump(), **overlay}
+    print(
+        json.dumps(
+            {"scenario_overlay": code_scenario, "keys": sorted(overlay.keys())},
+            ensure_ascii=False,
+        )
+    )
+    return BotConfig(**merged)

@@ -1,0 +1,10 @@
+# Example headlines (Cours de blé / wheat sims) — for LLM prompt tuning
+# Copy more lines from your runs below.
+
+00:00 Début de la simulation - Ouverture du marché
+04:00 Note technique : le prix du blé
+02:00 Consensus de marché sur Blé de France
+09:00 Rappel : Blé de France : AG aujourd'hui à 11h00
+18:10 Statistiques : nouvelle baisse des stocks de blé mondial
+06:00 Weather market : prévisions alarmistes de sécheresse prolongée aux Etats-Unis
+12:05 Blé de France : CLTB annonce un profit de 80 M€ (consensus : 120 M€)

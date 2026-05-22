@@ -1,0 +1,9 @@
+{
+  "poll_interval_ms": 280,
+  "max_order_qty": 500,
+  "news_max_order_qty": 450,
+  "max_shares_above_baseline": 350,
+  "position_band_qty": 400,
+  "min_trade_interval_s": 3.0,
+  "news_signal_persistence": 1
+}

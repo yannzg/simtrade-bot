@@ -1,0 +1,10 @@
+{
+  "max_order_qty": 500,
+  "news_max_order_qty": 400,
+  "position_band_qty": 400,
+  "max_shares_above_baseline": 200,
+  "news_rules_enabled": true,
+  "llm_fallback_enabled": true,
+  "llm_news_timeout_s": 8.0,
+  "poll_interval_ms": 300
+}

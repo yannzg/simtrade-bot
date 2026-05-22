@@ -1,0 +1,11 @@
+{
+  "poll_interval_ms": 300,
+  "max_order_qty": 400,
+  "news_max_order_qty": 350,
+  "max_shares_above_baseline": 200,
+  "position_band_qty": 250,
+  "min_trade_interval_s": 4.0,
+  "allowed_order_types": ["LIM", "MAR"],
+  "protective_orders_enabled": false,
+  "llm_min_confidence": 0.6
+}

@@ -8,7 +8,17 @@ from time import time
 from playwright.async_api import BrowserContext, Page, async_playwright
 
 from .config import load_config
-from .page import pick_best_trading_page, read_news_ticker, read_snapshot
+from .page import (
+    _best_root,
+    diagnose_order_form,
+    pick_best_trading_page,
+    read_news_ticker,
+    read_snapshot,
+)
+
+
+def _mark(ok: bool) -> str:
+    return "OK" if ok else "FAIL"
 
 
 async def _dump_pages(context: BrowserContext, out_dir: Path) -> None:
@@ -49,7 +59,6 @@ async def _page_has_trading_text(p: Page) -> bool:
     except Exception:
         pass
 
-    # Also check iframes (common on SimTrade)
     try:
         for f in p.frames:
             try:
@@ -64,17 +73,57 @@ async def _page_has_trading_text(p: Page) -> bool:
     return False
 
 
+def _build_checklist(
+    *,
+    cdp_ok: bool,
+    trading_ok: bool,
+    snap: dict,
+    news: dict,
+    form: dict,
+) -> list[tuple[str, bool, str]]:
+    rows: list[tuple[str, bool, str]] = [
+        ("cdp_connected", cdp_ok, "Chrome remote debugging on cdp_url"),
+        ("trading_page", trading_ok, "Passer un ordre / Cash disponible visible"),
+        ("snapshot.last_price", snap.get("last_price") is not None, "Dernier cours"),
+        ("snapshot.cash_eur", snap.get("cash_eur") is not None, "Cash disponible"),
+        ("snapshot.titles_qty", snap.get("titles_qty") is not None, "Titres disponibles"),
+        ("snapshot.best_bid", snap.get("best_bid") is not None, "Carnet — best bid"),
+        ("snapshot.best_ask", snap.get("best_ask") is not None, "Carnet — best ask"),
+        (
+            "snapshot.recent_prices",
+            bool(snap.get("recent_prices")),
+            "Dernières transactions (≥1 price)",
+        ),
+        (
+            "news.ticker",
+            bool(news.get("visible_text") or news.get("items")),
+            "#ticker01 / bandeau defilant",
+        ),
+        ("form.type_ordre", bool(form.get("type_ordre_found")), "[name=type_ordre]"),
+        ("form.type_mar", bool(form.get("type_ordre_has_mar")), "Option (MAR)"),
+        ("form.type_lim", bool(form.get("type_ordre_has_lim")), "Option (LIM)"),
+        ("form.type_ml", bool(form.get("type_ordre_has_ml")), "Option (ML)"),
+        ("form.qte_ordre", bool(form.get("qte_ordre_found")), "[name=qte_ordre]"),
+        ("form.montant_ordre", bool(form.get("montant_ordre_found")), "Limit price field"),
+        ("form.submit_buy", bool(form.get("submit_buy")), "input[value=Acheter]"),
+        ("form.submit_sell", bool(form.get("submit_sell")), "input[value=Vendre]"),
+    ]
+    return rows
+
+
 async def main() -> None:
     cfg_path = Path("config.json")
     if not cfg_path.exists():
         raise SystemExit("Missing config.json. Copy config.example.json -> config.json and edit it.")
     cfg = load_config(cfg_path)
 
+    cdp_ok = True
     async with async_playwright() as pw:
         if cfg.use_existing_chrome:
             try:
                 browser = await pw.chromium.connect_over_cdp(cfg.cdp_url)
             except Exception as e:
+                cdp_ok = False
                 raise SystemExit(
                     "Could not connect to Chrome on "
                     f"{cfg.cdp_url!r} ({e}).\n\n"
@@ -86,7 +135,6 @@ async def main() -> None:
                     "  python -m bot.diagnose\n\n"
                     "See docs/PROCESS.md for details."
                 ) from e
-            # Don't assume the first context/page is the one with the simulator.
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             page = context.pages[0] if context.pages else await context.new_page()
         else:
@@ -107,7 +155,6 @@ async def main() -> None:
             await _dump_pages(context, out_dir)
             chosen = page
         else:
-            # Dump all contexts/pages (CDP can have multiple).
             caps = await _all_contexts_and_pages(browser)
             print(f"contexts={len(browser.contexts)}")
             for ci, pi, ctx, p in caps:
@@ -124,46 +171,47 @@ async def main() -> None:
 
             chosen = await pick_best_trading_page(browser, page)
 
+        trading_ok = await _page_has_trading_text(chosen)
+        try:
+            print(f"[chosen] url={chosen.url!r}")
+        except Exception:
+            pass
+
         snap = await read_snapshot(chosen)
         print(json.dumps(snap.__dict__, ensure_ascii=False, indent=2))
 
         news = await read_news_ticker(chosen)
-        print(json.dumps(
-            {
-                "news_visible_text": news.visible_text,
-                "news_items": list(news.items),
-                "news_fingerprint": news.fingerprint,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ))
+        news_payload = {
+            "news_visible_text": news.visible_text,
+            "news_items": list(news.items),
+            "news_fingerprint": news.fingerprint,
+        }
+        print(json.dumps(news_payload, ensure_ascii=False, indent=2))
 
-        # --- Dump order form HTML so we can write precise selectors ---
-        print("\n=== ORDER FORM DIAGNOSIS ===")
-        from .page import _best_root
         root = await _best_root(chosen)
+        form = await diagnose_order_form(root)
 
-        # Print all visible inputs
+        print("\n=== ORDER FORM DIAGNOSIS ===")
+        print(json.dumps(form, ensure_ascii=False, indent=2))
+
         print("\n-- Visible inputs on page --")
         try:
             inputs = root.locator("input:visible")
             n = await inputs.count()
             print(f"Found {n} visible inputs:")
-            for i in range(n):
+            for i in range(min(n, 25)):
                 inp = inputs.nth(i)
                 try:
-                    itype  = await inp.get_attribute("type") or "text"
-                    iname  = await inp.get_attribute("name") or ""
-                    iph    = await inp.get_attribute("placeholder") or ""
-                    iid    = await inp.get_attribute("id") or ""
-                    ival   = await inp.input_value()
-                    print(f"  [{i}] type={itype!r} name={iname!r} id={iid!r} placeholder={iph!r} value={ival!r}")
+                    itype = await inp.get_attribute("type") or "text"
+                    iname = await inp.get_attribute("name") or ""
+                    iid = await inp.get_attribute("id") or ""
+                    ival = await inp.input_value()
+                    print(f"  [{i}] type={itype!r} name={iname!r} id={iid!r} value={ival!r}")
                 except Exception as e:
                     print(f"  [{i}] <error: {e}>")
         except Exception as e:
             print(f"  <error listing inputs: {e}>")
 
-        # Print all visible selects
         print("\n-- Visible selects on page --")
         try:
             selects = root.locator("select:visible")
@@ -173,8 +221,7 @@ async def main() -> None:
                 sel = selects.nth(i)
                 try:
                     sname = await sel.get_attribute("name") or ""
-                    sid   = await sel.get_attribute("id") or ""
-                    # get option texts
+                    sid = await sel.get_attribute("id") or ""
                     opts = await sel.locator("option").all_inner_texts()
                     print(f"  [{i}] name={sname!r} id={sid!r} options={opts}")
                 except Exception as e:
@@ -182,37 +229,50 @@ async def main() -> None:
         except Exception as e:
             print(f"  <error listing selects: {e}>")
 
-        # Dump inner HTML of the "Passer un ordre" section
-        print("\n-- HTML of order entry section --")
-        try:
-            for selector in ("section, div, form, article", "div, section", "*"):
-                candidate = root.locator(selector).filter(has_text="Passer un ordre").first
-                if await candidate.count():
-                    html = await candidate.inner_html()
-                    # Truncate if very long
-                    if len(html) > 4000:
-                        html = html[:4000] + "\n... [truncated]"
-                    print(html)
-                    break
-        except Exception as e:
-            print(f"<error: {e}>")
+        checklist = _build_checklist(
+            cdp_ok=cdp_ok,
+            trading_ok=trading_ok,
+            snap=snap.__dict__,
+            news=news_payload,
+            form=form,
+        )
+        print("\n=== DIAGNOSE CHECKLIST ===")
+        n_fail = 0
+        for key, ok, hint in checklist:
+            print(f"[{_mark(ok)}] {key}  — {hint}")
+            if not ok:
+                n_fail += 1
+        print(f"\nSummary: {len(checklist) - n_fail}/{len(checklist)} passed")
+        if n_fail:
+            print("Fix FAIL items before setting dry_run: false.")
+
+        checklist_path = out_dir / "checklist.json"
+        checklist_path.write_text(
+            json.dumps(
+                {
+                    "summary": {"passed": len(checklist) - n_fail, "total": len(checklist)},
+                    "items": [
+                        {"key": k, "ok": ok, "hint": h} for k, ok, h in checklist
+                    ],
+                    "snapshot": snap.__dict__,
+                    "news": news_payload,
+                    "form": form,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
         print("\n=== END FORM DIAGNOSIS ===\n")
-
-        # Save form diagnosis to file too
-        diag_path = out_dir / "form_diagnosis.txt"
-        print(f"(Re-run and redirect output to see full diagnosis, or check {out_dir})")
+        print(f"Saved screenshots + {checklist_path}")
 
         if not cfg.use_existing_chrome:
-            print(f"Saved screenshots under: {out_dir}")
             print("Keeping the window open for 20s so you can see it...")
             await chosen.wait_for_timeout(20_000)
             await context.close()
             await browser.close()
-        else:
-            print(f"Saved screenshots under: {out_dir}")
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-

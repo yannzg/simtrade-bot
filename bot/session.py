@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 
 from playwright.async_api import Browser, Page
 
+from .intro_parse import IntroHints, parse_intro_hints
 from .parse import parse_euro_number
 
 
@@ -21,6 +22,15 @@ class SimBrief:
     objective_line: str | None
     intro_source: str | None = None
     intro_url: str | None = None
+    intro_hints: IntroHints | None = None
+
+    def llm_context_block(self) -> str:
+        parts: list[str] = []
+        if self.objective_line:
+            parts.append(f"Objective: {self.objective_line}")
+        if self.intro_hints and self.intro_hints.summary_for_llm:
+            parts.append(self.intro_hints.summary_for_llm)
+        return "\n".join(parts)
 
 
 def parse_expected_relative_performance(text: str) -> tuple[float | None, float | None]:
@@ -172,6 +182,8 @@ async def load_sim_brief(browser: Browser, page: Page, *, read_intro: bool) -> S
         if om:
             objective = om.group(1).strip()[:200]
 
+    hints = parse_intro_hints(intro_text) if intro_text.strip() else None
+
     return SimBrief(
         code_scenario=code,
         id_simulation=id_sim,
@@ -181,6 +193,7 @@ async def load_sim_brief(browser: Browser, page: Page, *, read_intro: bool) -> S
         objective_line=objective,
         intro_source=intro_source,
         intro_url=intro_url,
+        intro_hints=hints,
     )
 
 

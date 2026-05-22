@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+from dataclasses import replace as _dc_replace
 from pathlib import Path
 from time import monotonic
 
 from playwright.async_api import Browser, BrowserContext, Page, Playwright, async_playwright
 
-from .config import BotConfig, load_config
+from .config import BotConfig, apply_scenario_overlay, load_config
+from .gcp_env import ensure_env_loaded
 from .news_strategy import decide_from_news_batch
+from .run_log import RunLogger, make_run_log_path
 from .page import (
     ensure_on_trading_page,
     get_trading_url,
@@ -36,6 +39,7 @@ async def _connect_browser(cfg: BotConfig) -> tuple[Playwright, Browser, Browser
 
 
 async def main() -> None:
+    ensure_env_loaded()
     cfg_path = Path("config.json")
     if not cfg_path.exists():
         raise SystemExit("Missing config.json. Copy config.example.json -> config.json and edit it.")
@@ -51,6 +55,11 @@ async def main() -> None:
     baseline_cash: float | None = None
     baseline_pos: int | None = None
     target_pos: int | None = None
+    # Cooldown: suppress technical buys for 45s after a news-driven sell
+    last_news_sell_t: float = 0.0
+    NEWS_SELL_COOLDOWN_S: float = 45.0
+    # Rolling price history accumulated across polls (index 0 = oldest, -1 = newest)
+    price_history: list[float] = []
 
     try:
         # Auto-accept blocking JS dialogs (alerts/confirm) that can appear on order submission.
@@ -107,6 +116,12 @@ async def main() -> None:
         sim_brief = await load_sim_brief(
             browser, page, read_intro=cfg.read_intro_at_start
         )
+        cfg = apply_scenario_overlay(cfg, sim_brief.code_scenario)
+        run_logger = RunLogger(
+            make_run_log_path(sim_brief.id_simulation)
+            if cfg.run_log_enabled
+            else None
+        )
         rel_soft_cap = cfg.rel_perf_soft_cap_eur
         if sim_brief.expected_rel_max_eur is not None:
             rel_soft_cap = min(rel_soft_cap, sim_brief.expected_rel_max_eur * 0.85)
@@ -120,6 +135,11 @@ async def main() -> None:
                         "intro_url": sim_brief.intro_url,
                         "title": sim_brief.title,
                         "objective": sim_brief.objective_line,
+                        "intro_hints": (
+                            sim_brief.intro_hints.summary_for_llm
+                            if sim_brief.intro_hints
+                            else None
+                        ),
                         "expected_rel_perf_eur": [
                             sim_brief.expected_rel_min_eur,
                             sim_brief.expected_rel_max_eur,
@@ -193,6 +213,7 @@ async def main() -> None:
                                     ensure_ascii=False,
                                 )
                             )
+                            run_logger.event("news_new", headline=line)
             except Exception as e:
                 print(json.dumps({"news_error": str(e)}, ensure_ascii=False))
 
@@ -237,6 +258,13 @@ async def main() -> None:
                 continue
             consecutive_empty = 0
 
+            # Accumulate a rolling price buffer (up to 300 polls ≈ 90 s at 300 ms)
+            # so decide() sees 90 seconds of context instead of the 3-second page window.
+            if snap.last_price:
+                price_history.append(float(snap.last_price))
+                if len(price_history) > 300:
+                    price_history = price_history[-300:]
+
             # Establish baseline on first valid snapshot
             if (
                 baseline_cash is None
@@ -250,6 +278,12 @@ async def main() -> None:
                     target_pos = baseline_pos
                 else:
                     target_pos = int(cfg.target_position_qty)
+                # Initialize entry_price for the pre-existing position so sell_floor = starting price.
+                # Without this, entry_price stays None → sell_floor = sell_min_price (~45€),
+                # allowing the bot to sell initial shares far below their acquisition cost.
+                if snap.titles_qty and snap.titles_qty > 0 and snap.last_price:
+                    entry_price = float(snap.last_price)
+                    last_pos = int(snap.titles_qty)
                 print(
                     json.dumps(
                         {
@@ -257,6 +291,7 @@ async def main() -> None:
                             "baseline_pos": baseline_pos,
                             "target_pos": target_pos,
                             "position_band_qty": cfg.position_band_qty,
+                            "entry_price_init": entry_price,
                         },
                         ensure_ascii=False,
                     )
@@ -276,6 +311,29 @@ async def main() -> None:
                     base_val = float(baseline_cash) + int(baseline_pos) * float(px)
                     rel = actual_val - base_val
                     print(json.dumps({"rel_perf_eur": round(rel, 2), "px": px}, ensure_ascii=False))
+                    run_logger.event(
+                        "snap",
+                        rel_perf_eur=round(rel, 2),
+                        px=px,
+                        cash=snap.cash_eur,
+                        pos=snap.titles_qty,
+                    )
+                    if (
+                        cfg.rel_perf_stop_bot_eur is not None
+                        and rel <= cfg.rel_perf_stop_bot_eur
+                    ):
+                        print(
+                            json.dumps(
+                                {
+                                    "stop_bot": True,
+                                    "rel_perf_eur": round(rel, 2),
+                                    "floor": cfg.rel_perf_stop_bot_eur,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        run_logger.event("stop_bot", rel_perf_eur=round(rel, 2))
+                        break
             except Exception:
                 pass
 
@@ -353,8 +411,16 @@ async def main() -> None:
             except Exception as e:
                 print(json.dumps({"protective_error": str(e)}, ensure_ascii=False))
 
+            # Give decide() the full 90-second rolling history instead of the 3-second page window.
+            # recent_prices[0] = most recent, so reverse the history buffer before passing.
+            snap_for_decide = (
+                _dc_replace(snap, recent_prices=list(reversed(price_history)))
+                if len(price_history) >= cfg.min_prices
+                else snap
+            )
+
             d = decide(
-                snap,
+                snap_for_decide,
                 fast_ema_alpha=cfg.fast_ema_alpha,
                 slow_ema_alpha=cfg.slow_ema_alpha,
                 momentum_threshold=cfg.momentum_threshold,
@@ -380,15 +446,36 @@ async def main() -> None:
             if cfg.news_trading_enabled and fresh_news_lines:
                 actionable = [ln for ln in fresh_news_lines if ln not in traded_news]
                 if actionable:
+                    # Apply position-band cap to news orders too (was using raw max_position_qty,
+                    # ignoring target_pos + band, which let news buy 1200 shares when band = 600).
+                    effective_news_max_pos = cfg.max_position_qty
+                    if target_pos is not None:
+                        effective_news_max_pos = min(cfg.max_position_qty, target_pos + cfg.position_band_qty)
+                    news_qty_cap = cfg.news_max_order_qty or min(cfg.max_order_qty, 400)
                     nd = await decide_from_news_batch(
                         actionable,
                         snap,
-                        max_order_qty=cfg.max_order_qty,
-                        max_position_qty=cfg.max_position_qty,
+                        max_order_qty=news_qty_cap,
+                        max_position_qty=effective_news_max_pos,
                         min_cash_reserve_eur=cfg.min_cash_reserve_eur,
-                        sim_context=sim_brief.objective_line or "",
-                        api_key=cfg.anthropic_api_key,
+                        sim_context=sim_brief.llm_context_block(),
+                        code_scenario=sim_brief.code_scenario,
+                        intro_hints=sim_brief.intro_hints,
+                        news_rules_enabled=cfg.news_rules_enabled,
+                        llm_fallback_enabled=cfg.llm_fallback_enabled,
+                        llm_min_confidence=cfg.llm_min_confidence,
+                        gcp_project_id=cfg.gcp_project_id,
+                        gcp_region=cfg.gcp_region,
+                        gcp_credentials_path=cfg.gcp_credentials_path,
                         model=cfg.llm_news_model,
+                        llm_timeout_s=cfg.llm_news_timeout_s,
+                    )
+                    run_logger.event(
+                        "news_decision",
+                        headlines=actionable,
+                        side=nd.side,
+                        qty=nd.qty,
+                        reason=nd.reason,
                     )
                     if nd.side in ("buy", "sell") and nd.qty > 0:
                         d = nd
@@ -438,13 +525,27 @@ async def main() -> None:
                 last_signal_side = ""
 
             now = monotonic()
+            # Suppress technical buys for NEWS_SELL_COOLDOWN_S after a news-driven sell.
+            # Without this, the bot can sell on bad news then immediately buy back as
+            # the market reprices — paying the full spike spread on the rebuy.
+            in_news_sell_cooldown = (
+                d.side == "buy"
+                and not d.reason.startswith("news")
+                and (now - last_news_sell_t) < NEWS_SELL_COOLDOWN_S
+            )
+            if in_news_sell_cooldown:
+                print(
+                    f"[skip] news-sell cooldown: {now - last_news_sell_t:.0f}s / "
+                    f"{NEWS_SELL_COOLDOWN_S:.0f}s remaining"
+                )
             should_act = (
                 d.side in ("buy", "sell")
                 and d.qty > 0
                 and signal_streak >= persist_needed
                 and (now - last_action_t) >= cfg.min_trade_interval_s
+                and not in_news_sell_cooldown
             )
-            if d.side in ("buy", "sell") and d.qty > 0 and not should_act:
+            if d.side in ("buy", "sell") and d.qty > 0 and not should_act and not in_news_sell_cooldown:
                 print(
                     f"[skip] side={d.side} streak={signal_streak}/{persist_needed} "
                     f"interval={now - last_action_t:.1f}s/{cfg.min_trade_interval_s}s"
@@ -466,6 +567,15 @@ async def main() -> None:
                     )
                 )
                 should_act = False
+
+            if should_act and d.reason.startswith("news"):
+                run_logger.event(
+                    "order_intent",
+                    side=d.side,
+                    qty=d.qty,
+                    reason=d.reason,
+                    rel_perf_eur=rel_eur,
+                )
 
             if should_act:
                 if cfg.pre_order_delay_ms > 0:
@@ -491,7 +601,7 @@ async def main() -> None:
                     )
                 )
                 try:
-                    await place_order(
+                    ok = await place_order(
                         page,
                         side=d.side,
                         qty=d.qty,
@@ -499,13 +609,20 @@ async def main() -> None:
                         trigger_price=d.trigger_price,
                         limit_price=d.limit_price,
                         dry_run=cfg.dry_run,
+                        verify=cfg.order_verify_enabled and not cfg.dry_run,
                     )
                 except Exception as exc:
                     print(json.dumps({"order_error": str(exc)}, ensure_ascii=False))
                 else:
-                    if d.reason.startswith("news:"):
+                    if ok:
+                        run_logger.event("order_placed", side=d.side, qty=d.qty, reason=d.reason)
+                    else:
+                        print(json.dumps({"order_failed": True, "reason": d.reason}, ensure_ascii=False))
+                    if "news(" in d.reason or d.reason.startswith("news"):
                         for line in fresh_news_lines:
                             traded_news.add(line)
+                        if d.side == "sell":
+                            last_news_sell_t = monotonic()
                 last_action_t = monotonic()
 
             # Jittered poll interval: ±30% of base so timing is never perfectly regular
