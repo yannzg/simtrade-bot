@@ -225,6 +225,30 @@ def relative_performance_eur(
     return actual - base
 
 
+def apply_min_shares_guard(
+    decision,
+    *,
+    position_qty: int | None,
+    min_shares_target: int | None,
+):
+    """Block sells that would miss a 'hold at least N shares' simulation objective."""
+    from .strategy import Decision
+
+    if min_shares_target is None or position_qty is None:
+        return decision
+    if decision.side == "sell" and decision.qty > 0:
+        after = int(position_qty) - int(decision.qty)
+        if after < min_shares_target:
+            return Decision(
+                "hold",
+                reason=(
+                    f"min_shares guard: need ≥{min_shares_target} shares "
+                    f"(would be {after})"
+                ),
+            )
+    return decision
+
+
 def apply_rel_perf_guard(
     decision,
     *,

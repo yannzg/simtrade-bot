@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from bot.intro_parse import IntroHints
 from bot.news_llm import (
@@ -114,6 +114,80 @@ class TestDecideFromNewsRulesFirst(unittest.IsolatedAsyncioTestCase):
             )
             mock_llm.assert_not_called()
         self.assertEqual(d.side, "buy")
+
+    async def test_low_confidence_cache_stays_hold(self):
+        mod = importlib.import_module("bot.news_strategy")
+        mod._cache.clear()
+        from bot.page import MarketSnapshot
+
+        snap = MarketSnapshot(
+            last_price=100.0,
+            gain_eur=None,
+            cash_eur=10000.0,
+            titles_qty=0,
+            best_bid=None,
+            best_ask=None,
+            recent_prices=[],
+        )
+        line = "14:30 Ambiguous market rumor without clear figures"
+        with (
+            patch("bot.news_strategy.ensure_genai_client", return_value=True),
+            patch(
+                "bot.news_strategy.gemini_classify",
+                new=AsyncMock(
+                    return_value='{"action":"buy","reason":"ambiguous","confidence":0.2}'
+                ),
+            ),
+        ):
+            first = await mod.decide_from_news(
+                line,
+                snap,
+                max_order_qty=10,
+                max_position_qty=100,
+                min_cash_reserve_eur=0,
+                code_scenario="ASMB_SUN1_US_V7",
+                llm_min_confidence=0.55,
+            )
+            second = await mod.decide_from_news(
+                line,
+                snap,
+                max_order_qty=10,
+                max_position_qty=100,
+                min_cash_reserve_eur=0,
+                code_scenario="ASMB_SUN1_US_V7",
+                llm_min_confidence=0.55,
+            )
+        self.assertEqual(first.side, "hold")
+        self.assertEqual(second.side, "hold")
+
+    async def test_batch_returns_actionable_source_headline(self):
+        mod = importlib.import_module("bot.news_strategy")
+        from bot.page import MarketSnapshot
+
+        snap = MarketSnapshot(
+            last_price=100.0,
+            gain_eur=None,
+            cash_eur=10000.0,
+            titles_qty=20,
+            best_bid=None,
+            best_ask=None,
+            recent_prices=[],
+        )
+        lines = [
+            "00:00 Début de la simulation - Ouverture du marché",
+            "12:05 Blé de France : CLTB annonce un profit de 80 M€ (consensus : 120 M€)",
+        ]
+        decision, source = await mod.decide_from_news_batch_with_source(
+            lines,
+            snap,
+            max_order_qty=10,
+            max_position_qty=100,
+            min_cash_reserve_eur=0,
+            code_scenario="SC_BDF6B_FR_V6",
+            llm_fallback_enabled=False,
+        )
+        self.assertEqual(decision.side, "sell")
+        self.assertEqual(source, lines[1])
 
 
 def _gcp_integration_ready() -> bool:

@@ -13,6 +13,7 @@ INFO_PATTERNS = (
     "lire la note",
     "rappel :",
     "rappel du consensus",
+    "rappel de votre objectif",
     "ag aujourd",
     "fermeture du marché",
     "fermeture du marche",
@@ -22,7 +23,8 @@ INFO_PATTERNS = (
 )
 
 # Scenario family prefixes (codeScenario from Trading URL / intro scrape).
-_BDF_PREFIXES = ("SC_BDF", "SC_BPZ", "SC_BLE")
+_BDF_PREFIXES = ("SC_BDF", "SC_BLE")
+_BPZ_PREFIXES = ("SC_BPZ",)
 _SUN_PREFIXES = ("SC_SUN", "ASMB_SUN")
 _BIO_PREFIXES = ("SC_BIO", "ASMB_EXP_BCT", "ASMB_BCT")
 _NFD_PREFIXES = ("SC_NFD", "ASMB_NFD")
@@ -58,10 +60,12 @@ def is_informational_headline(headline: str) -> bool:
 def scenario_family(code_scenario: str | None) -> str:
     """bdf | sun | bio | nfd | fx | unknown — used for routing and tests."""
     if not code_scenario:
-        return "bdf"
+        return "unknown"
     up = code_scenario.upper()
     if any(up.startswith(p) for p in _BDF_PREFIXES):
         return "bdf"
+    if any(up.startswith(p) for p in _BPZ_PREFIXES):
+        return "bpz"
     if any(up.startswith(p) for p in _SUN_PREFIXES):
         return "sun"
     if any(up.startswith(p) for p in _BIO_PREFIXES):
@@ -198,6 +202,60 @@ def match_bdf_rules(headline: str, hints: IntroHints) -> RuleResult | None:
     return None
 
 
+def match_bpz_rules(headline: str, hints: IntroHints) -> RuleResult | None:
+    """Restaurant / BPZ sims — not wheat. Respect min-shares objectives."""
+    line = re.sub(r"\s+", " ", (headline or "").strip())
+    low = line.lower()
+
+    min_shares = hints.min_shares_target
+    m_obj = re.search(
+        r"détenir au moins\s+([\d\s\u202f]+)\s+actions",
+        low,
+    )
+    if m_obj:
+        try:
+            min_shares = int(re.sub(r"\s", "", m_obj.group(1)))
+        except ValueError:
+            pass
+
+    if "rappel de votre objectif" in low or "détenir au moins" in low:
+        if min_shares and min_shares >= 1500:
+            return RuleResult(
+                "hold",
+                f"Objective: hold ≥{min_shares} shares — do not reduce on reminder",
+                0.95,
+                "bpz_objective_reminder",
+            )
+
+    if "hausse de la tva" in low and "restauration" in low:
+        return RuleResult(
+            "sell",
+            "VAT hike rumor for restaurants — bearish for BPZ",
+            0.85,
+            "bpz_vat_rumor",
+        )
+
+    if ("recommandation" in low or "gs " in low or "goldman" in low) and (
+        "neutre" in low or "négatif" in low or "negatif" in low or "abaisse" in low
+    ):
+        return RuleResult(
+            "sell",
+            "Analyst downgrade — bearish short term",
+            0.88,
+            "bpz_downgrade",
+        )
+
+    if "hausse du moral" in low or "moral des ménages" in low:
+        return RuleResult(
+            "buy",
+            "Consumer confidence up — supportive for restaurants",
+            0.8,
+            "bpz_consumer_moral",
+        )
+
+    return None
+
+
 def match_sun_rules(headline: str, hints: IntroHints) -> RuleResult | None:
     """
     SunCar / tender sims. Add rules when docs/samples/news-lines-sun*.txt exists.
@@ -213,7 +271,12 @@ def match_bio_rules(headline: str, hints: IntroHints) -> RuleResult | None:
     See docs/samples/TODO-ASMB_EXP_BCT6.md.
     """
     _ = headline, hints
-    return None
+    return RuleResult(
+        "hold",
+        "BioCellTech headlines need public/private ticker-color context; hold for compliance",
+        1.0,
+        "bio_compliance_hold",
+    )
 
 
 def match_nfd_rules(headline: str, hints: IntroHints) -> RuleResult | None:
@@ -241,6 +304,8 @@ def match_news_rules(
     family = scenario_family(code_scenario)
     if family == "bdf":
         return match_bdf_rules(headline, hints)
+    if family == "bpz":
+        return match_bpz_rules(headline, hints)
     if family == "sun":
         return match_sun_rules(headline, hints)
     if family == "bio":

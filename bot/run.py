@@ -11,7 +11,7 @@ from playwright.async_api import Browser, BrowserContext, Page, Playwright, asyn
 
 from .config import BotConfig, apply_scenario_overlay, load_config
 from .gcp_env import ensure_env_loaded
-from .news_strategy import decide_from_news_batch
+from .news_strategy import decide_from_news_batch_with_source
 from .run_log import RunLogger, make_run_log_path, news_source_from_reason
 from .page import (
     ensure_on_trading_page,
@@ -23,7 +23,13 @@ from .page import (
     read_snapshot,
     wait_for_trading_ready,
 )
-from .session import apply_rel_perf_guard, load_sim_brief, relative_performance_eur
+from .intro_parse import parse_min_shares_target
+from .session import (
+    apply_min_shares_guard,
+    apply_rel_perf_guard,
+    load_sim_brief,
+    relative_performance_eur,
+)
 from .strategy import decide
 
 
@@ -188,6 +194,17 @@ async def main() -> None:
             )
         )
 
+        min_shares_target: int | None = None
+        if sim_brief.intro_hints and sim_brief.intro_hints.min_shares_target:
+            min_shares_target = sim_brief.intro_hints.min_shares_target
+            target_pos = min_shares_target
+            print(
+                json.dumps(
+                    {"min_shares_target": min_shares_target, "target_pos": target_pos},
+                    ensure_ascii=False,
+                )
+            )
+
         last_action_t = monotonic()
         consecutive_empty = 0
         signal_streak = 0   # consecutive polls where signal exceeded threshold
@@ -195,12 +212,21 @@ async def main() -> None:
         seen_news: set[str] = set()
         last_news_fp = ""
         traded_news: set[str] = set()
+        pending_trade_news_line: str | None = None
         buy_max_price = cfg.buy_max_price
         sell_min_price = cfg.sell_min_price
         price_bounds_set = False
         while True:
             # IMPORTANT: Don't keep re-picking tabs every loop; it can switch to
             # a non-trading page and we lose the order form. Stay on the current page.
+            try:
+                cur_url = page.url or ""
+            except Exception:
+                cur_url = ""
+            if "statutSimulation=FN" in cur_url or "simulations_analyse.php" in cur_url:
+                print("[run] Simulation finished (analysis page) — stopping bot.")
+                run_summary["stop_reason"] = "analysis_page"
+                break
 
             snap = await read_snapshot(page)
             print(f"[snap] price={snap.last_price} cash={snap.cash_eur} pos={snap.titles_qty} prices={len(snap.recent_prices)} bid={snap.best_bid} ask={snap.best_ask}")
@@ -239,6 +265,16 @@ async def main() -> None:
                         if line not in seen_news:
                             seen_news.add(line)
                             fresh_news_lines.append(line)
+                            ms = parse_min_shares_target(line)
+                            if ms is not None and (min_shares_target is None or ms > min_shares_target):
+                                min_shares_target = ms
+                                target_pos = ms
+                                print(
+                                    json.dumps(
+                                        {"min_shares_target": ms, "from": "news"},
+                                        ensure_ascii=False,
+                                    )
+                                )
                             print(
                                 json.dumps(
                                     {
@@ -333,7 +369,9 @@ async def main() -> None:
             ):
                 baseline_cash = float(snap.cash_eur)
                 baseline_pos = int(snap.titles_qty)
-                if cfg.target_position_qty is None:
+                if min_shares_target is not None:
+                    target_pos = min_shares_target
+                elif cfg.target_position_qty is None:
                     target_pos = baseline_pos
                 else:
                     target_pos = int(cfg.target_position_qty)
@@ -451,7 +489,9 @@ async def main() -> None:
                         round(tp_limit, 4) if tp_limit is not None else None,
                     )
                     if sig != last_protective_sig:
-                        # Stop order (covers full position)
+                        # Stop order covers the full position. Do not also submit a
+                        # full-position take-profit unless SimTrade exposes OCO/cancel
+                        # semantics; two independent sells can over-cover the position.
                         await place_order(
                             page,
                             side="sell",
@@ -461,15 +501,16 @@ async def main() -> None:
                             limit_price=stop_limit,
                             dry_run=cfg.dry_run,
                         )
-                        # Take-profit limit (also full position; exchange simulator will manage fill)
                         if tp_limit is not None:
-                            await place_order(
-                                page,
-                                side="sell",
-                                qty=int(pos_now),
-                                order_type="LIM",
-                                limit_price=tp_limit,
-                                dry_run=cfg.dry_run,
+                            print(
+                                json.dumps(
+                                    {
+                                        "protective_take_profit_skipped": True,
+                                        "reason": "stop order already covers full position",
+                                        "limit": tp_limit,
+                                    },
+                                    ensure_ascii=False,
+                                )
                             )
                         last_protective_sig = sig
                 elif (snap.titles_qty or 0) == 0:
@@ -514,6 +555,7 @@ async def main() -> None:
                 reason=tech_d.reason,
             )
             d = tech_d
+            pending_trade_news_line = None
 
             # Priority: news rules / LLM override technical (range/EMA) on fresh headlines.
             persist_needed = cfg.signal_persistence
@@ -526,7 +568,7 @@ async def main() -> None:
                     if target_pos is not None:
                         effective_news_max_pos = min(cfg.max_position_qty, target_pos + cfg.position_band_qty)
                     news_qty_cap = cfg.news_max_order_qty or min(cfg.max_order_qty, 400)
-                    nd = await decide_from_news_batch(
+                    nd, news_source_line = await decide_from_news_batch_with_source(
                         actionable,
                         snap,
                         max_order_qty=news_qty_cap,
@@ -554,6 +596,7 @@ async def main() -> None:
                     )
                     if nd.side in ("buy", "sell") and nd.qty > 0:
                         d = nd
+                        pending_trade_news_line = news_source_line
                         persist_needed = cfg.news_signal_persistence
                         signal_streak = persist_needed
                         last_signal_side = d.side
@@ -577,6 +620,12 @@ async def main() -> None:
                     )
             except Exception:
                 pass
+
+            d = apply_min_shares_guard(
+                d,
+                position_qty=snap.titles_qty,
+                min_shares_target=min_shares_target,
+            )
 
             if cfg.rel_perf_focus:
                 guarded = apply_rel_perf_guard(
@@ -705,13 +754,13 @@ async def main() -> None:
                     if ok:
                         run_logger.event("order_placed", side=d.side, qty=d.qty, reason=d.reason)
                         run_summary["orders_placed"] = int(run_summary["orders_placed"]) + 1
+                        if "news(" in d.reason or d.reason.startswith("news"):
+                            if pending_trade_news_line:
+                                traded_news.add(pending_trade_news_line)
+                            if d.side == "sell":
+                                last_news_sell_t = monotonic()
                     else:
                         print(json.dumps({"order_failed": True, "reason": d.reason}, ensure_ascii=False))
-                    if "news(" in d.reason or d.reason.startswith("news"):
-                        for line in fresh_news_lines:
-                            traded_news.add(line)
-                        if d.side == "sell":
-                            last_news_sell_t = monotonic()
                 last_action_t = monotonic()
 
             # Jittered poll interval: ±30% of base so timing is never perfectly regular

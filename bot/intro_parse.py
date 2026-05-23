@@ -20,6 +20,7 @@ class IntroHints:
     wheat_price_grid: tuple[tuple[float, float], ...] = ()
     harvest_qty_grid: tuple[tuple[float, float], ...] = ()
     per_table: tuple[tuple[float, float], ...] = ()
+    min_shares_target: int | None = None  # e.g. "détenir au moins 2 000 actions"
     summary_for_llm: str = ""
 
     def to_log_dict(self) -> dict:
@@ -49,9 +50,27 @@ class IntroHints:
             ]
         if self.per_table:
             out["per_table"] = [{"eps_eur": e, "bdf_eur": p} for e, p in self.per_table]
+        if self.min_shares_target is not None:
+            out["min_shares_target"] = self.min_shares_target
         if self.summary_for_llm:
             out["summary_for_llm"] = self.summary_for_llm
         return out
+
+
+def parse_min_shares_target(text: str) -> int | None:
+    """Parse 'détenir au moins 2 000 actions' from intro or news."""
+    t = _normalize_intro(text)
+    m = re.search(
+        r"détenir au moins\s+([\d\s\u202f]+)\s+actions",
+        t,
+        re.I,
+    )
+    if not m:
+        return None
+    try:
+        return int(re.sub(r"[\s\u202f]", "", m.group(1)))
+    except ValueError:
+        return None
 
 
 def _normalize_intro(text: str) -> str:
@@ -249,6 +268,8 @@ def _build_summary(hints: IntroHints) -> str:
         )
     if hints.per_table:
         parts.append(f"PER table: {len(hints.per_table)} EPS→price mappings.")
+    if hints.min_shares_target is not None:
+        parts.append(f"Simulation requires holding at least {hints.min_shares_target} shares.")
     return " ".join(parts)[:900]
 
 
@@ -261,6 +282,7 @@ def parse_intro_hints(intro_text: str) -> IntroHints:
     eps_consensus = _parse_eps_consensus(t)
     harvest_mt = _parse_consensus_harvest_mt(t)
     profit_meur = _parse_consensus_profit_meur(t)
+    min_shares = parse_min_shares_target(t)
 
     wheat_grid = _parse_two_row_grid(
         t,
@@ -301,7 +323,22 @@ def parse_intro_hints(intro_text: str) -> IntroHints:
         wheat_price_grid=hints.wheat_price_grid,
         harvest_qty_grid=hints.harvest_qty_grid,
         per_table=hints.per_table,
-        summary_for_llm=_build_summary(hints),
+        min_shares_target=min_shares,
+        summary_for_llm=_build_summary(
+            IntroHints(
+                ticker_name=hints.ticker_name,
+                ticker_code=hints.ticker_code,
+                market_efficiency=hints.market_efficiency,
+                per_ratio=hints.per_ratio,
+                eps_consensus_eur=hints.eps_consensus_eur,
+                consensus_harvest_mt=hints.consensus_harvest_mt,
+                consensus_profit_meur=hints.consensus_profit_meur,
+                wheat_price_grid=hints.wheat_price_grid,
+                harvest_qty_grid=hints.harvest_qty_grid,
+                per_table=hints.per_table,
+                min_shares_target=min_shares,
+            )
+        ),
     )
 
 

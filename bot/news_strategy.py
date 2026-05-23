@@ -15,7 +15,7 @@ from .news_rules import RuleResult, is_informational_headline, match_news_rules
 from .page import MarketSnapshot
 from .strategy import Decision
 
-_cache: dict[str, tuple[str, str]] = {}
+_cache: dict[str, tuple[str, str, float]] = {}
 
 
 def _qty_decision(
@@ -119,7 +119,12 @@ async def decide_from_news(
         return Decision("hold", reason="news: no rule match, LLM disabled")
 
     if line in _cache:
-        action, reason = _cache[line][0], _cache[line][1]
+        action, reason, confidence = _cache[line]
+        if confidence < llm_min_confidence:
+            return Decision(
+                "hold",
+                reason=f"news(vertex): low confidence {confidence:.2f}",
+            )
         return _qty_decision(
             action, reason, prefix="news(vertex)", last=last, **qty_kw
         )
@@ -149,7 +154,7 @@ async def decide_from_news(
             gcp_credentials_path=gcp_credentials_path,
         )
         action, reason, confidence = parse_action_json(raw)
-        _cache[line] = (action, reason)
+        _cache[line] = (action, reason, confidence)
         print(
             json.dumps(
                 {
@@ -197,6 +202,46 @@ async def decide_from_news_batch(
     model: str = "gemini-2.5-flash",
     llm_timeout_s: float = 8.0,
 ) -> Decision:
+    decision, _headline = await decide_from_news_batch_with_source(
+        headlines,
+        snap,
+        max_order_qty=max_order_qty,
+        max_position_qty=max_position_qty,
+        min_cash_reserve_eur=min_cash_reserve_eur,
+        sim_context=sim_context,
+        code_scenario=code_scenario,
+        intro_hints=intro_hints,
+        news_rules_enabled=news_rules_enabled,
+        llm_fallback_enabled=llm_fallback_enabled,
+        llm_min_confidence=llm_min_confidence,
+        gcp_project_id=gcp_project_id,
+        gcp_region=gcp_region,
+        gcp_credentials_path=gcp_credentials_path,
+        model=model,
+        llm_timeout_s=llm_timeout_s,
+    )
+    return decision
+
+
+async def decide_from_news_batch_with_source(
+    headlines: list[str],
+    snap: MarketSnapshot,
+    *,
+    max_order_qty: int,
+    max_position_qty: int,
+    min_cash_reserve_eur: float,
+    sim_context: str = "",
+    code_scenario: str | None = None,
+    intro_hints: IntroHints | None = None,
+    news_rules_enabled: bool = True,
+    llm_fallback_enabled: bool = True,
+    llm_min_confidence: float = 0.55,
+    gcp_project_id: str | None = None,
+    gcp_region: str = "us-central1",
+    gcp_credentials_path: str | None = None,
+    model: str = "gemini-2.5-flash",
+    llm_timeout_s: float = 8.0,
+) -> tuple[Decision, str | None]:
     decisions = []
     for h in headlines:
         d = await decide_from_news(
@@ -217,12 +262,12 @@ async def decide_from_news_batch(
             model=model,
             llm_timeout_s=llm_timeout_s,
         )
-        decisions.append(d)
+        decisions.append((d, h))
 
-    sells = [d for d in decisions if d.side == "sell" and d.qty > 0]
-    buys = [d for d in decisions if d.side == "buy" and d.qty > 0]
+    sells = [(d, h) for d, h in decisions if d.side == "sell" and d.qty > 0]
+    buys = [(d, h) for d, h in decisions if d.side == "buy" and d.qty > 0]
     if sells:
         return sells[0]
     if buys:
         return buys[0]
-    return Decision("hold", reason="news: no actionable signal")
+    return Decision("hold", reason="news: no actionable signal"), None

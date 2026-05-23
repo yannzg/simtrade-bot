@@ -918,6 +918,8 @@ async def place_order(
     )
 
     if verify and before_snap is not None:
-        await _verify_order_submitted(page, before=before_snap, side=side, qty=qty)
+        return await _verify_order_submitted(
+            page, before=before_snap, side=side, qty=qty
+        )
 
     return clicked

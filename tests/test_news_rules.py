@@ -123,6 +123,7 @@ class TestScenarioFamilies(unittest.TestCase):
         self.assertEqual(scenario_family("ASMB_SUN1_US_V7"), "sun")
         self.assertEqual(scenario_family("ASMB_EXP_BCT6_US_V1"), "bio")
         self.assertEqual(scenario_family("ASMB_NFD3_US_V1"), "nfd")
+        self.assertEqual(scenario_family(None), "unknown")
 
     def test_non_bdf_tradeable_headline_falls_through_to_llm(self):
         line = "14:00 SunCar: board recommends accepting the tender at 118 euros"
@@ -132,6 +133,16 @@ class TestScenarioFamilies(unittest.TestCase):
             hints=_HINTS,
         )
         self.assertIsNone(result)
+
+    def test_bio_headline_holds_without_public_private_context(self):
+        result = match_news_rules(
+            "10:00 BioCellTech: clinical trial update",
+            code_scenario="ASMB_EXP_BCT6_US_V1",
+            hints=_HINTS,
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.action, "hold")
+        self.assertEqual(result.rule_id, "bio_compliance_hold")
 
 
 class TestNewsRulesEdgeCases(unittest.TestCase):
