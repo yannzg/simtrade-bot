@@ -29,6 +29,7 @@ from .session import (
     apply_rel_perf_guard,
     load_sim_brief,
     relative_performance_eur,
+    resolve_rel_perf_grading_target,
 )
 from .strategy import decide
 
@@ -164,9 +165,25 @@ async def main() -> None:
             dry_run=cfg.dry_run,
         )
 
-        rel_soft_cap = cfg.rel_perf_soft_cap_eur
-        if sim_brief.expected_rel_max_eur is not None:
-            rel_soft_cap = min(rel_soft_cap, sim_brief.expected_rel_max_eur * 0.85)
+        rel_min, rel_max, rel_soft_cap, rel_target_source = resolve_rel_perf_grading_target(
+            sim_brief, cfg
+        )
+        if cfg.read_intro_at_start and sim_brief.expected_rel_max_eur is None:
+            print(
+                json.dumps(
+                    {
+                        "warning": "intro_notation_missing",
+                        "message": (
+                            "Could not read Notation rel-perf range from intro; "
+                            f"using fallback {rel_soft_cap:.0f} € ({rel_target_source}). "
+                            "Set expected_rel_max_eur in config/scenarios/{code}.json for this sim."
+                        ),
+                        "code_scenario": sim_brief.code_scenario,
+                        "intro_source": sim_brief.intro_source,
+                    },
+                    ensure_ascii=False,
+                )
+            )
         print(
             json.dumps(
                 {
@@ -182,12 +199,21 @@ async def main() -> None:
                             if sim_brief.intro_hints
                             else None
                         ),
-                        "expected_rel_perf_eur": [
-                            sim_brief.expected_rel_min_eur,
-                            sim_brief.expected_rel_max_eur,
-                        ],
-                        "rel_perf_soft_cap_eur": rel_soft_cap,
-                        "goal": "maximize relative performance vs baseline (first snapshot)",
+                        "grading": {
+                            "notation_rel_range_eur": [rel_min, rel_max],
+                            "notation_rel_target_eur": rel_max,
+                            "rel_target_source": rel_target_source,
+                            "rel_perf_soft_cap_eur": rel_soft_cap,
+                        },
+                        "do_nothing_baseline": (
+                            "first snapshot cash+shares (varies per simulation; set on first poll)"
+                        ),
+                        "goal": (
+                            f"maximize rel perf vs do-nothing baseline; "
+                            f"aim ~{rel_max:.0f} € for this scenario ({rel_target_source})"
+                            if rel_max is not None
+                            else "maximize relative performance vs do-nothing baseline"
+                        ),
                     }
                 },
                 ensure_ascii=False,
@@ -384,11 +410,14 @@ async def main() -> None:
                 print(
                     json.dumps(
                         {
-                            "baseline_cash": baseline_cash,
-                            "baseline_pos": baseline_pos,
+                            "do_nothing_baseline": {
+                                "cash_eur": baseline_cash,
+                                "shares": baseline_pos,
+                            },
                             "target_pos": target_pos,
                             "position_band_qty": cfg.position_band_qty,
                             "entry_price_init": entry_price,
+                            "notation_rel_target_eur": rel_max,
                         },
                         ensure_ascii=False,
                     )
@@ -557,6 +586,26 @@ async def main() -> None:
             d = tech_d
             pending_trade_news_line = None
 
+            rel_eur: float | None = None
+            try:
+                px = snap.last_price or (snap.recent_prices[0] if snap.recent_prices else None)
+                if (
+                    px is not None
+                    and snap.cash_eur is not None
+                    and snap.titles_qty is not None
+                    and baseline_cash is not None
+                    and baseline_pos is not None
+                ):
+                    rel_eur = relative_performance_eur(
+                        float(snap.cash_eur),
+                        int(snap.titles_qty),
+                        float(px),
+                        float(baseline_cash),
+                        int(baseline_pos),
+                    )
+            except Exception:
+                pass
+
             # Priority: news rules / LLM override technical (range/EMA) on fresh headlines.
             persist_needed = cfg.signal_persistence
             if cfg.news_trading_enabled and fresh_news_lines:
@@ -577,6 +626,7 @@ async def main() -> None:
                         sim_context=sim_brief.llm_context_block(),
                         code_scenario=sim_brief.code_scenario,
                         intro_hints=sim_brief.intro_hints,
+                        rel_perf_eur=rel_eur,
                         news_rules_enabled=cfg.news_rules_enabled,
                         llm_fallback_enabled=cfg.llm_fallback_enabled,
                         llm_min_confidence=cfg.llm_min_confidence,
@@ -600,26 +650,6 @@ async def main() -> None:
                         persist_needed = cfg.news_signal_persistence
                         signal_streak = persist_needed
                         last_signal_side = d.side
-
-            rel_eur: float | None = None
-            try:
-                px = snap.last_price or (snap.recent_prices[0] if snap.recent_prices else None)
-                if (
-                    px is not None
-                    and snap.cash_eur is not None
-                    and snap.titles_qty is not None
-                    and baseline_cash is not None
-                    and baseline_pos is not None
-                ):
-                    rel_eur = relative_performance_eur(
-                        float(snap.cash_eur),
-                        int(snap.titles_qty),
-                        float(px),
-                        float(baseline_cash),
-                        int(baseline_pos),
-                    )
-            except Exception:
-                pass
 
             d = apply_min_shares_guard(
                 d,

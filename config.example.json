@@ -17,10 +17,10 @@
   "momentum_threshold": 0.02,
   "spread_threshold": 0.15,
   "allowed_order_types": ["ML", "LIM", "MAR"],
-  "protective_orders_enabled": true,
+  "protective_orders_enabled": false,
   "stop_order_type": "ASD",
   "stop_limit_offset_pct": 0.003,
-  "take_profit_order_enabled": true,
+  "take_profit_order_enabled": false,
   "stop_loss_pct": 0.05,
   "min_trade_interval_s": 5.0,
   "signal_persistence": 1,
@@ -46,6 +46,9 @@
   "llm_fallback_enabled": true,
   "news_max_order_qty": 400,
   "rel_perf_stop_bot_eur": -8000,
-  "run_log_enabled": true
+  "run_log_enabled": true,
+  "auto_start_simulation": false,
+  "sim_ready_wait_s": 12,
+  "reload_on_empty_snap": false,
+  "startup_form_diag": false
 }
-

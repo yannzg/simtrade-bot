@@ -7,5 +7,6 @@
   "min_trade_interval_s": 6.0,
   "signal_persistence": 2,
   "news_signal_persistence": 1,
-  "rel_perf_soft_cap_eur": 9000
+  "expected_rel_max_eur": 10000,
+  "rel_perf_soft_cap_eur": 10000
 }

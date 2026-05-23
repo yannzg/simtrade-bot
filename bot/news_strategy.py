@@ -78,6 +78,7 @@ async def decide_from_news(
     gcp_credentials_path: str | None = None,
     model: str = "gemini-2.5-flash",
     llm_timeout_s: float = 8.0,
+    rel_perf_eur: float | None = None,
 ) -> Decision:
     line = re.sub(r"\s+", " ", (headline or "").strip())
     if not line:
@@ -143,6 +144,7 @@ async def decide_from_news(
         cash_eur=float(snap.cash_eur or 0),
         sim_context=sim_context,
         intro_hints=hints,
+        rel_perf_eur=rel_perf_eur,
     )
     try:
         raw = await gemini_classify(
@@ -201,6 +203,7 @@ async def decide_from_news_batch(
     gcp_credentials_path: str | None = None,
     model: str = "gemini-2.5-flash",
     llm_timeout_s: float = 8.0,
+    rel_perf_eur: float | None = None,
 ) -> Decision:
     decision, _headline = await decide_from_news_batch_with_source(
         headlines,
@@ -219,6 +222,7 @@ async def decide_from_news_batch(
         gcp_credentials_path=gcp_credentials_path,
         model=model,
         llm_timeout_s=llm_timeout_s,
+        rel_perf_eur=rel_perf_eur,
     )
     return decision
 
@@ -241,6 +245,7 @@ async def decide_from_news_batch_with_source(
     gcp_credentials_path: str | None = None,
     model: str = "gemini-2.5-flash",
     llm_timeout_s: float = 8.0,
+    rel_perf_eur: float | None = None,
 ) -> tuple[Decision, str | None]:
     decisions = []
     for h in headlines:
@@ -261,6 +266,7 @@ async def decide_from_news_batch_with_source(
             gcp_credentials_path=gcp_credentials_path,
             model=model,
             llm_timeout_s=llm_timeout_s,
+            rel_perf_eur=rel_perf_eur,
         )
         decisions.append((d, h))
 

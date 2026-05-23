@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 from playwright.async_api import Browser, Page
 
-from .intro_parse import IntroHints, parse_intro_hints
-from .parse import parse_euro_number
+from .intro_parse import IntroHints, parse_expected_relative_performance, parse_intro_hints
 
+if TYPE_CHECKING:
+    from .config import BotConfig
 
 @dataclass(frozen=True)
 class SimBrief:
@@ -42,26 +44,36 @@ class SimBrief:
                 parts.append(f"Market: {self.intro_hints.market_efficiency}")
             if self.intro_hints.summary_for_llm:
                 parts.append(self.intro_hints.summary_for_llm)
+        if self.expected_rel_max_eur is not None:
+            lo = self.expected_rel_min_eur if self.expected_rel_min_eur is not None else 0.0
+            code = self.code_scenario or "cette simulation"
+            parts.append(
+                f"Notation {code} (70 pts): performance relative attendue {lo:.0f}–"
+                f"{self.expected_rel_max_eur:.0f} € vs ne rien faire (plafond propre à ce scénario); "
+                f"viser ~{self.expected_rel_max_eur:.0f} € pour le maximum."
+            )
         return "\n".join(parts)
 
 
-def parse_expected_relative_performance(text: str) -> tuple[float | None, float | None]:
+def resolve_rel_perf_grading_target(
+    sim_brief: SimBrief,
+    cfg: BotConfig,
+) -> tuple[float | None, float | None, float | None, str]:
     """
-    SimTrade intros often say:
-      "performance relative située entre 0 € et 10 000 €"
-      "entre 0 € et 30 000 €"
+    Per-simulation grading ceiling from Notation (varies: 10k, 30k, 7k, …).
+
+    Priority: intro scrape → scenario overlay expected_rel_max_eur → rel_perf_soft_cap_eur.
     """
-    t = text.replace("\u202f", " ").replace("\xa0", " ")
-    m = re.search(
-        r"performance\s+relative[^.]{0,120}?entre\s+([0-9][0-9\s]*)\s*€\s+et\s+([0-9][0-9\s]*)\s*€",
-        t,
-        re.I | re.S,
-    )
-    if not m:
-        return None, None
-    lo = parse_euro_number(m.group(1))
-    hi = parse_euro_number(m.group(2))
-    return lo, hi
+    if sim_brief.expected_rel_max_eur is not None:
+        lo = sim_brief.expected_rel_min_eur if sim_brief.expected_rel_min_eur is not None else 0.0
+        return lo, sim_brief.expected_rel_max_eur, sim_brief.expected_rel_max_eur, "intro_notation"
+    if cfg.expected_rel_max_eur is not None:
+        lo = cfg.expected_rel_min_eur if cfg.expected_rel_min_eur is not None else 0.0
+        return lo, cfg.expected_rel_max_eur, cfg.expected_rel_max_eur, (
+            f"scenario_overlay:{sim_brief.code_scenario}"
+        )
+    cap = cfg.rel_perf_soft_cap_eur
+    return 0.0, cap, cap, "config_rel_perf_soft_cap"
 
 
 async def read_trading_form_meta(page: Page) -> dict[str, str]:
@@ -181,8 +193,13 @@ async def load_sim_brief(browser: Browser, page: Page, *, read_intro: bool) -> S
             if intro_text.strip():
                 intro_source, intro_url = "presentation", pres_url
 
-    if intro_text:
+    hints = parse_intro_hints(intro_text) if intro_text.strip() else None
+    rel_min = hints.expected_rel_min_eur if hints else None
+    rel_max = hints.expected_rel_max_eur if hints else None
+    if intro_text and (rel_min is None and rel_max is None):
         rel_min, rel_max = parse_expected_relative_performance(intro_text)
+
+    if intro_text:
         tm = re.search(r"Simulation\s+([^\n]+)", intro_text, re.I)
         if tm:
             title = tm.group(1).strip()[:120]
@@ -193,8 +210,6 @@ async def load_sim_brief(browser: Browser, page: Page, *, read_intro: bool) -> S
         )
         if om:
             objective = om.group(1).strip()[:200]
-
-    hints = parse_intro_hints(intro_text) if intro_text.strip() else None
 
     return SimBrief(
         code_scenario=code,

@@ -169,17 +169,41 @@ def build_llm_prompt(
     cash_eur: float,
     sim_context: str = "",
     intro_hints: IntroHints | None = None,
+    rel_perf_eur: float | None = None,
 ) -> str:
     hints = intro_hints or IntroHints()
     ctx_block = f"\nContexte simulation:\n{sim_context.strip()}\n" if sim_context else ""
     hints_block = ""
     if hints.summary_for_llm:
         hints_block = f"\nRepères intro: {hints.summary_for_llm}\n"
+    rel_max = hints.expected_rel_max_eur
+    if rel_max is None and sim_context:
+        # Fallback when hints omit range but session block includes Notation line.
+        m = re.search(
+            r"performance relative attendue\s+([0-9][0-9\s]*)\s*€\s*et\s*([0-9][0-9\s]*)\s*€",
+            sim_context.replace("\u202f", " "),
+            re.I,
+        )
+        if m:
+            from .parse import parse_euro_number
+
+            rel_max = parse_euro_number(m.group(2))
+    grade_block = ""
+    if rel_max is not None:
+        lo = hints.expected_rel_min_eur if hints.expected_rel_min_eur is not None else 0.0
+        grade_block = (
+            f"\nNotation SimTrade (70 pts performance) — plafond propre à CETTE simulation: "
+            f"gain RELATIF attendu entre {lo:.0f} € et {rel_max:.0f} € vs ne rien faire "
+            f"(cash+titres du premier instant, sans vos ordres). "
+            f"Viser ~{rel_max:.0f} € pour ce scénario (pas un plafond fixe global).\n"
+        )
+        if rel_perf_eur is not None:
+            grade_block += f"Performance relative actuelle: {rel_perf_eur:.0f} €.\n"
 
     return (
         "Tu es un trader quantitatif dans SimTrade (simulation pédagogique, fil d'actualités en français).\n"
         "Objectif: maximiser la performance RELATIVE vs ne rien faire (garder la position initiale).\n"
-        f"{ctx_block}{hints_block}"
+        f"{ctx_block}{grade_block}{hints_block}"
         f"État marché: cours {last:.2f} € | position {titles_qty} titres | "
         f"trésorerie {cash_eur:.2f} €\n\n"
         f'Fil d\'actualités: "{line}"\n\n'

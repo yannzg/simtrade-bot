@@ -9,6 +9,7 @@
   "signal_persistence": 1,
   "news_rules_enabled": true,
   "llm_fallback_enabled": true,
-  "rel_perf_soft_cap_eur": 8500,
+  "expected_rel_max_eur": 10000,
+  "rel_perf_soft_cap_eur": 10000,
   "rel_perf_floor_eur": -1500
 }

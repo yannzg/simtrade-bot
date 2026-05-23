@@ -21,6 +21,9 @@ class IntroHints:
     harvest_qty_grid: tuple[tuple[float, float], ...] = ()
     per_table: tuple[tuple[float, float], ...] = ()
     min_shares_target: int | None = None  # e.g. "détenir au moins 2 000 actions"
+    # Notation section (per sim): "performance relative située entre 0 € et X €"
+    expected_rel_min_eur: float | None = None
+    expected_rel_max_eur: float | None = None
     summary_for_llm: str = ""
 
     def to_log_dict(self) -> dict:
@@ -52,9 +55,33 @@ class IntroHints:
             out["per_table"] = [{"eps_eur": e, "bdf_eur": p} for e, p in self.per_table]
         if self.min_shares_target is not None:
             out["min_shares_target"] = self.min_shares_target
+        if self.expected_rel_min_eur is not None:
+            out["expected_rel_min_eur"] = self.expected_rel_min_eur
+        if self.expected_rel_max_eur is not None:
+            out["expected_rel_max_eur"] = self.expected_rel_max_eur
         if self.summary_for_llm:
             out["summary_for_llm"] = self.summary_for_llm
         return out
+
+
+def parse_expected_relative_performance(text: str) -> tuple[float | None, float | None]:
+    """
+    SimTrade Notation section (70 pts): relative gain vs do-nothing baseline.
+
+    Example: "entre 0 € et 10 000 €" or "entre 0 € et 30 000 €" depending on scenario.
+    """
+    t = _normalize_intro(text)
+    t = re.sub(r"\*+", "", t)
+    m = re.search(
+        r"performance\s+relative[^.]{0,160}?entre\s+([0-9][0-9\s]*)\s*€\s+et\s+([0-9][0-9\s]*)\s*€",
+        t,
+        re.I | re.S,
+    )
+    if not m:
+        return None, None
+    lo = parse_euro_number(m.group(1))
+    hi = parse_euro_number(m.group(2))
+    return lo, hi
 
 
 def parse_min_shares_target(text: str) -> int | None:
@@ -270,6 +297,13 @@ def _build_summary(hints: IntroHints) -> str:
         parts.append(f"PER table: {len(hints.per_table)} EPS→price mappings.")
     if hints.min_shares_target is not None:
         parts.append(f"Simulation requires holding at least {hints.min_shares_target} shares.")
+    if hints.expected_rel_max_eur is not None:
+        lo = hints.expected_rel_min_eur if hints.expected_rel_min_eur is not None else 0.0
+        hi = hints.expected_rel_max_eur
+        parts.append(
+            f"Grading (70 pts): relative P&L vs do-nothing expected {lo:g}–{hi:g} €; "
+            f"aim for ~{hi:g} € for maximum performance score."
+        )
     return " ".join(parts)[:900]
 
 
@@ -283,6 +317,7 @@ def parse_intro_hints(intro_text: str) -> IntroHints:
     harvest_mt = _parse_consensus_harvest_mt(t)
     profit_meur = _parse_consensus_profit_meur(t)
     min_shares = parse_min_shares_target(t)
+    rel_min, rel_max = parse_expected_relative_performance(t)
 
     wheat_grid = _parse_two_row_grid(
         t,
@@ -324,6 +359,8 @@ def parse_intro_hints(intro_text: str) -> IntroHints:
         harvest_qty_grid=hints.harvest_qty_grid,
         per_table=hints.per_table,
         min_shares_target=min_shares,
+        expected_rel_min_eur=rel_min,
+        expected_rel_max_eur=rel_max,
         summary_for_llm=_build_summary(
             IntroHints(
                 ticker_name=hints.ticker_name,
@@ -337,6 +374,8 @@ def parse_intro_hints(intro_text: str) -> IntroHints:
                 harvest_qty_grid=hints.harvest_qty_grid,
                 per_table=hints.per_table,
                 min_shares_target=min_shares,
+                expected_rel_min_eur=rel_min,
+                expected_rel_max_eur=rel_max,
             )
         ),
     )

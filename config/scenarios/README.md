@@ -53,7 +53,8 @@ Copy [`_template.json`](_template.json) to `{codeScenario}.json` and adjust. Onl
 | `llm_min_confidence` | Minimum LLM confidence to act on ambiguous headlines |
 | `allowed_order_types` | Subset of `MAR`, `LIM`, `ML`, `ASD`, `APD` allowed for this sim |
 | `protective_orders_enabled` | Stop / take-profit automation (often off for relative-perf sims) |
-| `rel_perf_soft_cap_eur` / `rel_perf_floor_eur` | Stop adding risk when far ahead / behind baseline |
+| `expected_rel_max_eur` | Notation grading ceiling for this sim (10k, 30k, …); used if intro scrape fails |
+| `rel_perf_soft_cap_eur` / `rel_perf_floor_eur` | Legacy fallback cap / floor vs do-nothing baseline |
 | `rel_perf_stop_bot_eur` | Exit bot entirely if relative perf below threshold |
 
 JSON does not support comments. Use this table (or duplicate `_template.json`) when authoring a new overlay.

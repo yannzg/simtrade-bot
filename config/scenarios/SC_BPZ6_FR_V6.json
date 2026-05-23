@@ -1,0 +1,12 @@
+{
+  "target_position_qty": 2000,
+  "position_band_qty": 200,
+  "max_order_qty": 400,
+  "news_max_order_qty": 300,
+  "max_shares_above_baseline": 1200,
+  "min_trade_interval_s": 4.0,
+  "signal_persistence": 2,
+  "news_signal_persistence": 1,
+  "sell_trail_pct": 0.02,
+  "poll_interval_ms": 400
+}

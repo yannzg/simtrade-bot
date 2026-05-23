@@ -1,7 +1,6 @@
-playwright>=1.53.0
+playwright==1.53.0
 pydantic>=2.7.0
 typing_extensions>=4.12.0
 python-dotenv>=1.0.0
 google-auth>=2.29.0
 google-genai>=1.0.0
-

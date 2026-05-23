@@ -95,7 +95,10 @@ class BotConfig(BaseModel):
 
     # Optimize for SimTrade relative performance (70% of grade).
     rel_perf_focus: bool = True
-    # Stop new buys when already this far ahead of do-nothing baseline (intro often cites 0–10k €).
+    # Notation max for THIS scenario (fallback when intro scrape fails). Varies per sim — see config/scenarios/.
+    expected_rel_min_eur: float | None = None
+    expected_rel_max_eur: float | None = None
+    # Legacy fallback if expected_rel_max_eur unset (do not assume 30k globally).
     rel_perf_soft_cap_eur: float = 8500.0
     rel_perf_floor_eur: float = -1500.0
 
