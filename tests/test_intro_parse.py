@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from bot.intro_parse import IntroHints, parse_intro_hints
+from bot.intro_parse import IntroHints, parse_expected_relative_performance, parse_intro_hints
 from bot.news_rules import match_news_rules
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -14,6 +14,25 @@ _SAMPLES = _REPO / "docs" / "samples"
 
 def _load_sample(name: str) -> str:
     return (_SAMPLES / name).read_text(encoding="utf-8")
+
+
+class TestExpectedRelativePerformance(unittest.TestCase):
+    def test_bdf1_ag_notation_30k(self):
+        text = _load_sample("intro-bdf1-ag-per.txt")
+        lo, hi = parse_expected_relative_performance(text)
+        self.assertEqual(lo, 0.0)
+        self.assertEqual(hi, 30000.0)
+
+    def test_bdf5a_notation_10k(self):
+        text = _load_sample("intro-bdf5a-efficient.txt")
+        lo, hi = parse_expected_relative_performance(text)
+        self.assertEqual(lo, 0.0)
+        self.assertEqual(hi, 10000.0)
+
+    def test_hints_include_notation_target(self):
+        hints = parse_intro_hints(_load_sample("intro-bdf1-ag-per.txt"))
+        self.assertEqual(hints.expected_rel_max_eur, 30000.0)
+        self.assertIn("30000", hints.summary_for_llm.replace(" ", ""))
 
 
 class TestIntroSamples(unittest.TestCase):

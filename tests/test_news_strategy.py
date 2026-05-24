@@ -87,6 +87,22 @@ class TestBuildLlmPrompt(unittest.TestCase):
         self.assertIn("récolte", prompt)
         self.assertIn("BioCellTech", prompt)
 
+    def test_notation_target_in_prompt(self):
+        prompt = build_llm_prompt(
+            "12:00 Blé de France : profit en hausse",
+            last=125.5,
+            titles_qty=100,
+            cash_eur=50000.0,
+            intro_hints=IntroHints(
+                expected_rel_min_eur=0.0,
+                expected_rel_max_eur=30000.0,
+            ),
+            rel_perf_eur=5000.0,
+        )
+        self.assertIn("30000", prompt)
+        self.assertIn("70 pts", prompt)
+        self.assertIn("Performance relative actuelle: 5000", prompt)
+
 
 class TestDecideFromNewsRulesFirst(unittest.IsolatedAsyncioTestCase):
     async def test_rule_match_skips_llm(self):
